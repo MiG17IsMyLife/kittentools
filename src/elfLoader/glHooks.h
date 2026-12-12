@@ -2,6 +2,8 @@
 #include <glad/gl.h>
 
 void *GLHooks_GetProcAddress(const char *procName);
+void GLHooks_UseLegacyClampToEdge(void);
+void GLHooks_EnableSharedFramebufferUpdates(void);
 
 /* Stand-in for the default framebuffer; 0 = off. */
 void GLHooks_SetDefaultFramebuffer(GLuint fbo);

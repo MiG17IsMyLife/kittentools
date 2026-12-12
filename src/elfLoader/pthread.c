@@ -9,6 +9,13 @@ int hook_pthreadOnce(int *once_control, void (*init_routine)(void));
 int hook_schedGetPriorityMax(int policy);
 int hook_schedGetPriorityMin(int policy);
 
+/* glibc i386 passes the cleanup buffer in EAX. The cancellation bridge
+ * does not unwind guest threads, so registering the buffer has no effect. */
+static void __attribute__((regparm(1))) pthread_cleanup_buffer(void *buffer)
+{
+    (void)buffer;
+}
+
 void pthreadBridge_initBridges(void)
 {
     log_debug(plfBridges, "Initializing Pthread Emulation...");
@@ -19,25 +26,37 @@ void pthreadBridge_initBridges(void)
     symbol_register("pthread_create", pthreadEmu_pthreadCreate, NULL);
     symbol_register("pthread_join", pthreadEmu_pthreadJoin, NULL); 
     symbol_register("pthread_detach", pthreadEmu_pthreadDetach, NULL);
+    symbol_register("pthread_tryjoin_np", pthreadEmu_pthreadTryjoin, NULL);
+    symbol_register("pthread_timedjoin_np", pthreadEmu_pthreadTimedjoin, NULL);
+    symbol_register("pthread_attr_setaffinity_np", pthreadEmu_pthreadAttrSetaffinity, NULL);
+    symbol_register("pthread_yield", pthreadEmu_schedYield, NULL);
     symbol_register("pthread_exit", pthreadEmu_pthreadExit, NULL);
     symbol_register("pthread_self", pthreadEmu_pthreadSelf, NULL);
     symbol_register("pthread_equal", pthreadEmu_pthreadEqual, NULL);
     symbol_register("pthread_cancel", pthreadEmu_pthreadCancel, NULL);
+    symbol_register("pthread_setcancelstate", pthreadEmu_pthreadSetcancelstate, NULL);
+    symbol_register("pthread_setcanceltype", pthreadEmu_pthreadSetcanceltype, NULL);
+    symbol_register("pthread_testcancel", pthreadEmu_pthreadTestcancel, NULL);
+    symbol_register("__pthread_register_cancel", pthread_cleanup_buffer, NULL);
+    symbol_register("__pthread_unregister_cancel", pthread_cleanup_buffer, NULL);
 
     /* Thread attributes */
     symbol_register("pthread_attr_init", pthreadEmu_pthreadAttrInit, NULL);
     symbol_register("pthread_attr_destroy", pthreadEmu_pthreadAttrDestroy, NULL);
     symbol_register("pthread_attr_setstacksize", pthreadEmu_pthreadAttrSetstacksize, NULL);
     symbol_register("pthread_attr_getstacksize", pthreadEmu_pthreadAttrGetstacksize, NULL);
+    symbol_register("pthread_attr_setstack", pthreadEmu_pthreadAttrSetstack, NULL);
     symbol_register("pthread_attr_setdetachstate", pthreadEmu_pthreadAttrSetdetachstate, NULL);
     symbol_register("pthread_attr_getdetachstate", pthreadEmu_pthreadAttrGetdetachstate, NULL);
 
     /* Scheduling */
     symbol_register("pthread_setschedparam", pthreadEmu_pthreadSetSchedparam, NULL);
     symbol_register("pthread_getschedparam", pthreadEmu_pthreadGetSchedparam, NULL);
+    symbol_register("pthread_setaffinity_np", pthreadEmu_pthreadSetAffinity, NULL);
     symbol_register("sched_yield", pthreadEmu_schedYield, NULL);
-    symbol_register("pthread_attr_setschedparam", hook_ret_zero, NULL);
-    symbol_register("pthread_attr_setschedpolicy", hook_ret_zero, NULL);
+    symbol_register("pthread_attr_setschedparam", pthreadEmu_pthreadAttrSetSchedparam, NULL);
+    symbol_register("pthread_attr_getschedparam", pthreadEmu_pthreadAttrGetSchedparam, NULL);
+    symbol_register("pthread_attr_setschedpolicy", pthreadEmu_pthreadAttrSetSchedpolicy, NULL);
     symbol_register("sched_getaffinity", hook_ret_zero, NULL);
     symbol_register("sched_setaffinity", hook_ret_zero, NULL);
 
@@ -102,6 +121,7 @@ void pthreadBridge_initBridges(void)
     symbol_register("sem_destroy", emuSemDestroy, NULL);
     symbol_register("sem_wait", emuSemWait, NULL);
     symbol_register("sem_trywait", emuSemTrywait, NULL);
+    symbol_register("sem_timedwait", emuSemTimedwait, NULL);
     symbol_register("sem_post", emuSemPost, NULL);
     symbol_register("sem_getvalue", emuSemGetValue, NULL);
     symbol_register("sem_open", emuSemOpen, NULL);

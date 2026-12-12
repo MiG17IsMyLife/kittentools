@@ -1,7 +1,7 @@
 #include "amLib.h"
 #include "../elfLoader/symbol.h"
 #include "../devices/securityBoard.h"
-#include "../games/patchlib.h"
+#include "../utils/patchlib.h"
 #include "../log/log.h"
 #include "../config/config.h"
 #include <winsock2.h>

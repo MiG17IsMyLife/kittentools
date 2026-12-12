@@ -28,11 +28,12 @@ Display *hook_XOpenDisplay(const char *name)
     log_debug(plfGUI, "XOpenDisplay(\"%s\")\n", name ? name : "NULL");
     *(int *)(s_dummyDisplay + 0x84) = 0;                                           // Offset 0x84: Default Screen (int)
     *(void **)(s_dummyDisplay + 0x8C) = s_dummyScreens;                            // Offset 0x8C: Screens pointer
-    *(Window *)(s_dummyScreens + 0x08) = 0;                                        // Offset 0x08 : window ID
+    *(Window *)(s_dummyScreens + 0x08) = 1;                                        // Offset 0x08 : root window ID
     *(int *)(s_dummyScreens + 0x0C) = Config.display.width;                          // Offset 0x0C: Width
     *(int *)(s_dummyScreens + 0x10) = Config.display.height;                         // Offset 0x10: Height
     *(char **)(s_dummyDisplay + 0x6C) = s_commandBuffer;                           // Offset 0x6C: Current buffer pointer??
     *(char **)(s_dummyDisplay + 0x70) = s_commandBuffer + sizeof(s_commandBuffer); // Offset 0x70: bufmax??
+    *(int *)(s_dummyDisplay + 0x88) = 1;
     g_Display = (Display *)&s_dummyDisplay;
     return g_Display;
 }
@@ -42,16 +43,121 @@ int hook_XCloseDisplay(Display *dpy)
     return 0;
 }
 
+Window hook_XRootWindow(Display *dpy, int screen)
+{
+    return dpy && screen == 0 ? 1 : 0;
+}
+
+int hook_XGetWindowAttributes(Display *dpy, Window window, XWindowAttributes *attributes)
+{
+    if (!attributes || !window)
+        return 0;
+    static Visual visual = {
+        .visualid = 1, .class_type = 4, .red_mask = 0xff0000,
+        .green_mask = 0x00ff00, .blue_mask = 0x0000ff, .bits_per_rgb = 8, .map_entries = 256,
+    };
+    RECT rect = {0};
+    POINT position = {0};
+    if (window == 1)
+    {
+        rect.right = Config.display.width;
+        rect.bottom = Config.display.height;
+    }
+    else if (!GetClientRect((HWND)window, &rect) || !ClientToScreen((HWND)window, &position))
+        return 0;
+    *attributes = (XWindowAttributes){
+        .x = position.x, .y = position.y, .width = rect.right, .height = rect.bottom,
+        .depth = 24, .visual = &visual, .root = 1, .class_type = 1,
+        .map_state = window == 1 || IsWindowVisible((HWND)window) ? 2 : 0,
+        .screen = dpy ? dpy->screens : NULL,
+    };
+    return 1;
+}
+
+int hook_XMoveResizeWindow(Display *dpy, Window window, int x, int y, unsigned width, unsigned height)
+{
+    HWND target = (HWND)window;
+    RECT rect = {0, 0, (LONG)width, (LONG)height};
+    DWORD style = GetWindowLong(target, GWL_STYLE);
+    if (!AdjustWindowRect(&rect, style, FALSE))
+        return 0;
+    UINT flags = SWP_NOACTIVATE | SWP_NOZORDER;
+    /* A cabinet can request a client origin of (0, 0), which would place the
+     * Windows title bar off-screen and undo the user's desktop placement. */
+    if (graphics_owns_window_position(target))
+        flags |= SWP_NOMOVE;
+    return SetWindowPos(target, NULL, x + rect.left, y + rect.top,
+                        rect.right - rect.left, rect.bottom - rect.top, flags);
+}
+
+int hook_XRaiseWindow(Display *dpy, Window window)
+{
+    return SetWindowPos((HWND)window, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+}
+
+void *hook_XCreateGC(Display *dpy, Drawable drawable, unsigned long mask, const void *values)
+{
+    COLORREF *color = calloc(1, sizeof(*color));
+    if (color && values && (mask & (1u << 2))) /* GCForeground */
+    {
+        unsigned long pixel = ((const unsigned long *)values)[2];
+        *color = RGB((pixel >> 16) & 0xff, (pixel >> 8) & 0xff, pixel & 0xff);
+    }
+    return color;
+}
+
+int hook_XFreeGC(Display *dpy, void *context)
+{
+    free(context);
+    return 1;
+}
+
+Pixmap hook_XCreatePixmap(Display *dpy, Drawable drawable, unsigned width, unsigned height, unsigned depth)
+{
+    return (Pixmap)CreateBitmap((int)width, (int)height, 1, depth == 1 ? 1 : 32, NULL);
+}
+
+int hook_XSetForeground(Display *dpy, void *context, unsigned long color)
+{
+    if (!context)
+        return 0;
+    *(COLORREF *)context = RGB((color >> 16) & 0xff, (color >> 8) & 0xff, color & 0xff);
+    return 1;
+}
+
+int hook_XFillRectangle(Display *dpy, Drawable drawable, void *context, int x, int y, unsigned width, unsigned height)
+{
+    if (!context)
+        return 0;
+    HWND window = (HWND)drawable;
+    bool bitmap = GetObjectType((HGDIOBJ)drawable) == OBJ_BITMAP;
+    HDC dc = bitmap ? CreateCompatibleDC(NULL) : GetDC(window);
+    if (!dc)
+        return 0;
+    HGDIOBJ previous = bitmap ? SelectObject(dc, (HBITMAP)drawable) : NULL;
+    HBRUSH brush = CreateSolidBrush(*(COLORREF *)context);
+    RECT rect = {x, y, x + (LONG)width, y + (LONG)height};
+    int result = brush ? FillRect(dc, &rect, brush) : 0;
+    if (brush)
+        DeleteObject(brush);
+    if (bitmap)
+    {
+        if (previous)
+            SelectObject(dc, previous);
+        DeleteDC(dc);
+    }
+    else
+        ReleaseDC(window, dc);
+    return result;
+}
+
 Window hook_XCreateWindow(Display *dpy, Window parent, int x, int y, unsigned int width, unsigned int height,
                            unsigned int border_width, int depth, unsigned int class_type, void *visual, unsigned long valuemask,
                            XSetWindowAttributes *attributes)
 {
     log_debug(plfGUI, "XCreateWindow: %ux%u\n", Config.display.width, Config.display.height);
 
-    if (!g_Window)
-    {
-        startGraphics();
-    }
+    startGraphics();
 
     return (Window)g_Window;
 }
@@ -61,9 +167,12 @@ int hook_XDestroyWindow(Display *dpy, Window win)
     return 1;
 }
 
-void hook_XMapWindow(Display *dpy, Window win)
+int hook_XMapWindow(Display *dpy, Window win)
 {
-    return;
+    if (!IsWindow((HWND)win))
+        return 0;
+    ShowWindow((HWND)win, SW_SHOW);
+    return 1;
 }
 
 int hook_XMoveWindow(Display *dpy, Window win, int x, int y)
@@ -98,11 +207,36 @@ int hook_XGetErrorText(Display *dpy, int code, char *buffer, int length)
 
 Atom hook_XInternAtom(Display *dpy, const char *atom_name, bool create_if_not_exist)
 {
+    if (strcmp(atom_name, "_NET_WM_STATE") == 0)
+        return 256;
+    if (strcmp(atom_name, "_NET_WM_STATE_FULLSCREEN") == 0)
+        return 257;
     return 1;
+}
+
+int hook_XChangeProperty(Display *dpy, Window window, Atom property, Atom type, int format,
+                         int mode, const unsigned char *data, int elements)
+{
+    if (!IsWindow((HWND)window))
+        return 3; /* BadWindow */
+    if (property != 256 || type != 4 || format != 32 || mode != 0)
+        return 8; /* BadMatch */
+    bool fullscreenRequested = false;
+    for (int i = 0; data && i < elements; ++i)
+    {
+        Atom value;
+        memcpy(&value, data + i * sizeof(value), sizeof(value));
+        if (value == 257)
+            fullscreenRequested = true;
+    }
+    /* Windows display settings are applied by the existing fullscreen configuration. */
+    log_debug(plfGUI, "X11 fullscreen requested: %d", fullscreenRequested);
+    return 0;
 }
 
 int hook_XPending(Display *dpy)
 {
+    processEvents();
     return 0;
 }
 
@@ -267,6 +401,8 @@ Cursor hook_XCreatePixmapCursor(Display *dpy, Pixmap source, Pixmap mask, void *
 
 int hook_XFreePixmap(Display *dpy, Pixmap pixmap)
 {
+    if (GetObjectType((HGDIOBJ)pixmap) == OBJ_BITMAP)
+        DeleteObject((HGDIOBJ)pixmap);
     return 1;
 }
 

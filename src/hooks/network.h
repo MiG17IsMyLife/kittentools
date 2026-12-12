@@ -1,5 +1,6 @@
 #pragma once
 
+#include <stdbool.h>
 #include <winsock2.h>
 
 #ifndef SIOCGIFFLAGS
@@ -11,15 +12,6 @@
 #ifndef SIOCGIFNETMASK
 #define SIOCGIFNETMASK 0x891B
 #endif
-
-#define MAX_DNS_LENGTH 256
-struct dns_hook_entry
-{
-    char from[MAX_DNS_LENGTH];
-    char to[MAX_DNS_LENGTH];
-};
-
-
 
 typedef struct
 {
@@ -42,6 +34,9 @@ typedef struct
 
 extern netFunc g_netFunc;
 void InitNetworkBridge(netFunc *netFunc);
-void dns_entry_init();
-bool match_domain(const char *target, const char *pattern);
+/* Register redirects before the guest starts its network threads. */
+bool dns_hook_add(const char *from, const char *to);
+/* Legacy host lookups follow later matching redirects in registration order. */
+const char *dns_hook_resolve(const char *name, bool followRedirects);
+void dns_entry_init(void);
 int handleNetworkIoctl(int fd, unsigned long request, void *argp);

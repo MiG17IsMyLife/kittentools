@@ -13,7 +13,7 @@
 #include "../../graphics/textureFilter.h"
 #include "wmmt3.h"
 #include "wmmt3Graphics.h"
-#include "../patchlib.h"
+#include "../../utils/patchlib.h"
 #include "../../config/config.h"
 #include "wmmt3Config.h"
 #include "../../elfLoader/elfLoader.h"

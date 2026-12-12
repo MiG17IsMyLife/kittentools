@@ -35,3 +35,9 @@
 #ifndef RENAMED_str
 #define RENAMED_str(old_s, old_n, s, n)
 #endif
+#ifndef RENAMED_bool
+#define RENAMED_bool(old_s, old_n, s, n)
+#endif
+#ifndef RENAMED_hex
+#define RENAMED_hex(old_s, old_n, s, n)
+#endif

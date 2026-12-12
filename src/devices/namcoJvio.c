@@ -128,14 +128,28 @@ static void consume_requests(void)
     }
 }
 
-int namcoJvioInit(void)
+int namcoJvioReset(void)
 {
     lock();
     g_requestLength = 0;
     g_replyLength = 0;
     unlock();
+    return 0;
+}
+
+int namcoJvioInit(void)
+{
+    namcoJvioReset();
     log_info(plfJvs, "JVIO: FCA-1 board attached on /dev/ttyM3");
     return 0;
+}
+
+int namcoJvioSense(void)
+{
+    lock();
+    int sense = getSenseLine();
+    unlock();
+    return sense;
 }
 
 ssize_t namcoJvioRead(int fd, void *buf, size_t count)

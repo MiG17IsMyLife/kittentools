@@ -4,9 +4,11 @@
 #include <malloc.h>
 #include <time.h>
 #include <stdbool.h>
+#include <share.h>
 #include <stdlib.h>
 #include "log.h"
 #include "../config/config.h"
+#include "../elfLoader/guestProcess.h"
 
 
 // Thread Local Storage for per-thread buffer (eliminates lock contention)
@@ -255,7 +257,7 @@ void logInit(void)
         g_savedConsoleOutputCP = 0;
     // Open a sync log file (overwritten each run) for easier post-mortem
     // analysis. ANSI color escapes are stripped on write so it stays plain text.
-    fopen_s(&g_logFile, "kitten.log", "w");
+    g_logFile = _fsopen(guest_process_is_replay() ? "kitten-child.log" : "kitten.log", "w", _SH_DENYWR);
 }
 
 void logShutdown(void)

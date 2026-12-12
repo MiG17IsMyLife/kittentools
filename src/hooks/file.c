@@ -2,6 +2,8 @@
 #include <dirent.h>
 #include <libgen.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <fcntl.h>
 #include <io.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -10,8 +12,11 @@
 #include <direct.h>
 #include <shlwapi.h>
 #include "../config/config.h"
+#include "../graphics/frameStall.h"
 #include "../graphics/gpuCompat.h"
 #include "../elfLoader/graphics.h"
+#include "../elfLoader/linuxEvents.h"
+#include "../elfLoader/network.h"
 #include "../log/log.h"
 #include "file.h"
 #include "network.h"
@@ -19,6 +24,28 @@
 
 static const char *redirected_path(const char *pathname);
 static const FileObserver *g_observer;
+static bool g_nativeDirectories;
+static bool g_writableFd[2048];
+static SRWLOCK g_writableFdLock = SRWLOCK_INIT;
+
+static void track_writable_fd(int fd, bool writable)
+{
+    if (!g_nativeDirectories || (unsigned)fd >= sizeof(g_writableFd) / sizeof(*g_writableFd))
+        return;
+    AcquireSRWLockExclusive(&g_writableFdLock);
+    g_writableFd[fd] = writable;
+    ReleaseSRWLockExclusive(&g_writableFdLock);
+}
+
+void hook_sync(void)
+{
+    fflush(NULL);
+    AcquireSRWLockShared(&g_writableFdLock);
+    for (size_t fd = 0; fd < sizeof(g_writableFd) / sizeof(*g_writableFd); ++fd)
+        if (g_writableFd[fd])
+            _commit((int)fd);
+    ReleaseSRWLockShared(&g_writableFdLock);
+}
 
 #define REAL_FUNC(name) name
 #define HOOK_FILE_NAME "NUL"
@@ -135,6 +162,11 @@ void getKittenPath(const char *originalPath, char *targetPath)
 
 int hook_mkdir(const char *path, mode_t mode)
 {
+    if (g_nativeDirectories)
+    {
+        char buffer[KITTEN_PATH_MAX];
+        return _mkdir(mapGuestTmpPath(path, buffer));
+    }
     if (strncmp(path, "/tmp", 4) == 0)
     {
         path += 1;
@@ -145,36 +177,41 @@ int hook_mkdir(const char *path, mode_t mode)
     return _mkdir(winPath);
 }
 
-int hook_open(const char *pathname, int flags, ...)
+void file_use_native_directories(bool enable)
+{
+    g_nativeDirectories = enable;
+}
+
+static int open_path(const char *pathname, int flags, int mode)
 {
     int fd = 0;
-    int mode = 0; 
     char *path = (char *)pathname;
     char winPath[MAX_PATH];
     DeviceDescriptor* device = NULL;
-    if (flags & 0x40)
-    {
-        va_list args;
-        va_start(args, flags);
-        mode = va_arg(args, int);
-        va_end(args);
-    }
 
     int (*_open)(const char *pathname, int flags, ...) = REAL_FUNC(open);
 
-    device = getDeviceByPath((char*)pathname);
+    flags = LinuxFlagsToWindowsFlags(flags);
+    device = getDeviceByPath(pathname);
     if (device)
     {
-        fd = _open(device->redirectPoint, flags, mode);
-        device->fd = fd;
+        fd = (flags & _O_CREAT) ? _open(device->redirectPoint, flags, mode) : _open(device->redirectPoint, flags);
+        int error = fd < 0 ? errno : 0;
+        if (fd >= 0)
+            device->fd = fd;
+        log_debug(plfHooks, "open: %s (%s) -> %d (errno %d)", pathname, device->name, fd, error);
+        errno = error;
         return fd;
     }
-
-    flags = LinuxFlagsToWindowsFlags(flags);
 
     const char *redirect = redirected_path(pathname);
     if (redirect)
         path = (char *)redirect;
+
+    char mappedPath[KITTEN_PATH_MAX];
+    const char *mapped = file_mapped_directory_path(pathname, mappedPath);
+    if (mapped)
+        path = (char *)mapped;
 
     if (strncmp(pathname, "/tmp/", 5) == 0)
     {
@@ -182,14 +219,37 @@ int hook_open(const char *pathname, int flags, ...)
         path = winPath;
     }
     
-    int opened = mode ? _open(path, flags, mode) : _open(path, flags);
+    int opened = (flags & _O_CREAT) ? _open(path, flags, mode) : _open(path, flags);
+    if (flags & (_O_WRONLY | _O_RDWR))
+        track_writable_fd(opened, true);
     if (g_observer && opened >= 0)
         g_observer->opened(pathname, opened, NULL);
     return opened;
 }
 
+int hook_open(const char *pathname, int flags, ...)
+{
+    int mode = 0;
+    if (flags & 0x40)
+    {
+        va_list args;
+        va_start(args, flags);
+        mode = va_arg(args, int);
+        va_end(args);
+    }
+    uint64_t started = frameStall_begin();
+    int fd = open_path(pathname, flags, mode);
+    frameStall_end(STALL_FILE_OPEN, started, 0, pathname);
+    return fd;
+}
+
 int hook_close(int fd)
 {
+    int eventResult;
+    if (linux_events_close(fd, &eventResult))
+        return eventResult;
+    track_writable_fd(fd, false);
+
     int (*_close)(int fd) = REAL_FUNC(close);
 
     /* Or a reused descriptor would be routed to the board. */
@@ -229,9 +289,8 @@ int hook_open64(const char *pathname, int flags, ...)
     return hook_open(pathname, flags, mode);
 }
 
-FILE *hook_fopen(const char *restrict pathname, const char *restrict mode)
+static FILE *open_stream(const char *restrict pathname, const char *restrict mode, void *address)
 {
-    void *address = __builtin_return_address(0);
     char newPath[KITTEN_PATH_MAX];
     char *path = (char *)pathname;
     FILE *(*_fopen)(const char *restrict pathname, const char *restrict mode) = REAL_FUNC(fopen);
@@ -258,13 +317,28 @@ FILE *hook_fopen(const char *restrict pathname, const char *restrict mode)
     if (redirect)
         path = (char *)redirect;
 
+    char mappedPath[KITTEN_PATH_MAX];
+    const char *mapped = file_mapped_directory_path(pathname, mappedPath);
+    if (mapped)
+        path = (char *)mapped;
+
     char binaryMode[16];
     mode = stream_mode(mode, binaryMode);
 
     log_debug(plfHooks, "fopen: %s (as %s) with mode %s at %p", pathname, path, mode, address);
     FILE *stream = _fopen(path, mode);
+    if (stream && (mode[0] != 'r' || strchr(mode, '+')))
+        track_writable_fd(_fileno(stream), true);
     if (g_observer && stream)
         g_observer->opened(pathname, -1, stream);
+    return stream;
+}
+
+FILE *hook_fopen(const char *restrict pathname, const char *restrict mode)
+{
+    uint64_t started = frameStall_begin();
+    FILE *stream = open_stream(pathname, mode, __builtin_return_address(0));
+    frameStall_end(STALL_FILE_OPEN, started, 0, pathname);
     return stream;
 }
 
@@ -300,6 +374,87 @@ static const char *redirected_path(const char *pathname)
     return NULL;
 }
 
+/*
+ * Guest directories served from a host directory, for cabinet OS files that a
+ * game reads (for example the CA store under /etc/ssl/certs/). Only games that
+ * register a directory are affected.
+ */
+#define MAX_DIRECTORY_MAPS 4
+
+struct directory_map
+{
+    char guest[128];    /* absolute, ends with '/' */
+    char host[MAX_PATH]; /* absolute, ends with a separator */
+};
+
+static struct directory_map g_directoryMaps[MAX_DIRECTORY_MAPS];
+static int g_directoryMapCount;
+
+bool file_map_directory(const char *guestDirectory, const char *hostDirectory)
+{
+    if (g_directoryMapCount >= MAX_DIRECTORY_MAPS)
+        return false;
+    struct directory_map *map = &g_directoryMaps[g_directoryMapCount];
+
+    size_t guestLength = strlen(guestDirectory);
+    if (guestLength == 0 || guestLength >= sizeof(map->guest) || guestDirectory[0] != '/' ||
+        guestDirectory[guestLength - 1] != '/')
+        return false;
+
+    /* Absolute, so a later chdir by the guest does not move it. */
+    if (!_fullpath(map->host, hostDirectory, sizeof(map->host)))
+        return false;
+    size_t hostLength = strlen(map->host);
+    if (map->host[hostLength - 1] != '\\' && map->host[hostLength - 1] != '/')
+    {
+        if (hostLength + 1 >= sizeof(map->host))
+            return false;
+        strcat(map->host, "\\");
+    }
+
+    strcpy(map->guest, guestDirectory);
+    g_directoryMapCount++;
+    return true;
+}
+
+/* True when a relative path climbs out of where it starts. */
+static bool leaves_directory(const char *relativePath)
+{
+    const char *component = relativePath;
+    while (*component)
+    {
+        size_t length = strcspn(component, "/");
+        if (length == 2 && component[0] == '.' && component[1] == '.')
+            return true;
+        component += length;
+        while (*component == '/')
+            component++;
+    }
+    return false;
+}
+
+const char *file_mapped_directory_path(const char *pathname, char buffer[KITTEN_PATH_MAX])
+{
+    if (!pathname)
+        return NULL;
+    for (int i = 0; i < g_directoryMapCount; i++)
+    {
+        const struct directory_map *map = &g_directoryMaps[i];
+        size_t guestLength = strlen(map->guest);
+        if (strncmp(pathname, map->guest, guestLength) != 0)
+            continue;
+        const char *rest = pathname + guestLength;
+        /* "/etc/ssl/certs/../x" is not inside the directory on Linux either. */
+        if (leaves_directory(rest))
+            return NULL;
+        int written = snprintf(buffer, KITTEN_PATH_MAX, "%s%s", map->host, rest);
+        if (written < 0 || written >= KITTEN_PATH_MAX)
+            return NULL;
+        return buffer;
+    }
+    return NULL;
+}
+
 void file_use_linux_binary_semantics(bool enable)
 {
     g_linuxBinaryFiles = enable;
@@ -314,6 +469,8 @@ FILE *hook_fopen64(const char *pathname, const char *mode)
 int hook_fclose(FILE *stream)
 {
     int (*_fclose)(FILE *stream) = REAL_FUNC(fclose);
+    if (g_nativeDirectories && stream)
+        track_writable_fd(_fileno(stream), false);
     if (g_observer && stream)
         g_observer->closed(-1, stream);
     return _fclose(stream);
@@ -328,17 +485,25 @@ char *hook_fgets(char *str, int n, FILE *stream)
 
 ssize_t hook_read(int fd, void *buf, size_t count)
 {
+    ssize_t eventResult;
+    if (linux_events_read(fd, buf, count, &eventResult))
+        return eventResult;
+
+    /* On Linux, read on a socket is recv without flags. */
+    if (guest_socket_handle(fd) != INVALID_SOCKET)
+        return hook_recv(fd, buf, (int)count, 0);
+
     int (*_read)(int fd, void *buf, size_t count) = REAL_FUNC(read);
     DeviceDescriptor *device = getDevice(fd);
 
     if (device && device->read)
         return device->read(fd, buf, count);
 
-    if (!g_observer)
-        return _read(fd, buf, count);
-    long long offset = _lseeki64(fd, 0, SEEK_CUR);
+    long long offset = g_observer ? _lseeki64(fd, 0, SEEK_CUR) : 0;
+    uint64_t started = frameStall_begin();
     int got = _read(fd, buf, count);
-    if (got > 0)
+    frameStall_end(STALL_FILE_READ, started, got > 0 ? (uint64_t)got : 0, NULL);
+    if (g_observer && got > 0)
         g_observer->read(fd, NULL, offset, (size_t)got);
     return got;
 }
@@ -347,11 +512,11 @@ size_t hook_fread(void *buf, size_t size, size_t count, FILE *stream)
 {
     size_t (*_fread)(void *buf, size_t size, size_t count, FILE *stream) = REAL_FUNC(fread);
 
-    if (!g_observer)
-        return _fread(buf, size, count, stream);
-    long long offset = _ftelli64(stream);
+    long long offset = g_observer ? _ftelli64(stream) : 0;
+    uint64_t started = frameStall_begin();
     size_t got = _fread(buf, size, count, stream);
-    if (got > 0)
+    frameStall_end(STALL_FILE_READ, started, (uint64_t)got * size, NULL);
+    if (g_observer && got > 0)
         g_observer->read(-1, stream, offset, got * size);
     return got;
 }
@@ -378,6 +543,14 @@ void hook_rewind(FILE *stream)
 
 ssize_t hook_write(int fd, const void *buf, size_t count)
 {
+    ssize_t eventResult;
+    if (linux_events_write(fd, buf, count, &eventResult))
+        return eventResult;
+
+    /* On Linux, write on a socket is send without flags. */
+    if (guest_socket_handle(fd) != INVALID_SOCKET)
+        return hook_send(fd, buf, (int)count, 0);
+
     int (*_write)(int fd, const void *buf, size_t count) = REAL_FUNC(write);
 
     DeviceDescriptor *device = getDevice(fd);
@@ -403,5 +576,12 @@ int hook_ioctl(int fd, unsigned long int request, ...)
 
     if (request == SIOCGIFFLAGS || request == SIOCGIFADDR || request == SIOCGIFNETMASK)
         return handleNetworkIoctl(fd, request, argp);
+    if (request == 0x8927 && guest_socket_handle(fd) != INVALID_SOCKET) /* SIOCGIFHWADDR */
+        return guest_network_hardware_address(argp);
+    if (request == GUEST_FIONBIO || request == GUEST_FIONREAD) {
+        SOCKET socket = guest_socket_handle(fd);
+        if (socket != INVALID_SOCKET)
+            return guest_socket_ioctl(socket, request, argp);
+    }
     return 0;
 }

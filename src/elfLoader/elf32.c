@@ -3,6 +3,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+static bool parse_elf32(ElfFile *elf);
+
 bool load_elf32(ElfFile *elf, const char *path)
 {
     memset(elf, 0, sizeof(*elf));
@@ -25,24 +27,36 @@ bool load_elf32(ElfFile *elf, const char *path)
     }
     rewind(f);
 
-    elf->rawData = (char *)malloc((size_t)fsize);
-    if (!elf->rawData)
+    char *buffer = malloc((size_t)fsize);
+    if (!buffer)
     {
         fclose(f);
         return false;
     }
 
-    if (fread(elf->rawData, 1, (size_t)fsize, f) != (size_t)fsize)
+    if (fread(buffer, 1, (size_t)fsize, f) != (size_t)fsize)
     {
-        free(elf->rawData);
-        elf->rawData = NULL;
+        free(buffer);
         fclose(f);
         return false;
     }
     fclose(f);
+    elf->fileBuffer = buffer;
+    elf->rawData = buffer;
     elf->rawSize = (size_t)fsize;
+    return parse_elf32(elf);
+}
 
+bool load_elf32_from_memory(ElfFile *elf, const void *data, size_t size)
+{
+    memset(elf, 0, sizeof(*elf));
+    elf->rawData = data;
+    elf->rawSize = size;
+    return parse_elf32(elf);
+}
 
+static bool parse_elf32(ElfFile *elf)
+{
     if (elf->rawSize < sizeof(Elf32_Ehdr))
         goto fail;
     if ((unsigned char)elf->rawData[EI_MAG0] != ELFMAG0 ||
@@ -105,7 +119,7 @@ void free_elf32(ElfFile *elf)
 {
     free(elf->phdrs);
     free(elf->shdrs);
-    free(elf->rawData);
+    free(elf->fileBuffer);
     memset(elf, 0, sizeof(*elf));
 }
 

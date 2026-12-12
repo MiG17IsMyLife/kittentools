@@ -9,7 +9,7 @@
 
 #include "wmmt3.h"
 #include "wmmt3Hasp.h"
-#include "../patchlib.h"
+#include "../../utils/patchlib.h"
 #include "../../config/config.h"
 #include "wmmt3Config.h"
 #include "../../elfLoader/symbol.h"

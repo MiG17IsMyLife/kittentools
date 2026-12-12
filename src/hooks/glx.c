@@ -1,8 +1,10 @@
 
 #include <windows.h>
+#include <dwmapi.h>
 #include "../elfLoader/glHooks.h"
 #include "../config/config.h"
 #include "../graphics/fpsLimiter.h"
+#include "../graphics/frameStall.h"
 #include "../graphics/gui.h"
 
 GLuint msGetSinkFBO(void);
@@ -30,6 +32,28 @@ void irOnSwap(GLuint);
 #define GLX_PRESERVED_CONTENTS 0x801B
 
 HWND g_pbufWindow = NULL;
+static HGLRC (WINAPI *createContextAttribs)(HDC, HGLRC, const int *);
+static HGLRC shareAnchor;
+
+void glx_init_context_sharing(void)
+{
+    PROC function = wglGetProcAddress("wglCreateContextAttribsARB");
+    if ((uintptr_t)function > 3 && (uintptr_t)function != UINTPTR_MAX)
+        createContextAttribs = (void *)function;
+
+    /* Keep a never-current context in the main context's share group. Some
+     * WGL drivers reject a main context that is bound on the render thread. */
+    HDC dc = wglGetCurrentDC();
+    HGLRC mainContext = wglGetCurrentContext();
+    if (!dc || !mainContext || !wglMakeCurrent(NULL, NULL))
+        return;
+    HGLRC anchor = wglCreateContext(dc);
+    if (anchor && wglShareLists(mainContext, anchor))
+        shareAnchor = anchor;
+    else if (anchor)
+        wglDeleteContext(anchor);
+    wglMakeCurrent(dc, mainContext);
+}
 
 const char* getErrorString()
 {
@@ -132,10 +156,16 @@ GLXContext hook_GlxCreateContext(Display *dpy, XVisualInfo *vis, GLXContext shar
 void hook_GlxDestroyContext(Display *dpy, GLXContext ctx)
 {
     log_debug(plfBridges, "glXDestroyContext(%p)", ctx);
-    if (ctx)
-    {
+    if (!ctx)
+        return;
+    if (wglGetCurrentContext() == (HGLRC)ctx)
         wglMakeCurrent(NULL, NULL);
-        wglDeleteContext((HGLRC)g_GLContext);
+    if (wglDeleteContext((HGLRC)ctx) && (HGLRC)ctx == g_GLContext)
+    {
+        g_GLContext = NULL;
+        if (shareAnchor)
+            wglDeleteContext(shareAnchor);
+        shareAnchor = NULL;
     }
 }
 
@@ -197,6 +227,11 @@ bool hook_GlxQueryVersion(Display *dpy, int *major, int *minor)
 
 void *hook_GlxGetProcAddress(const char *procName)
 {
+    if (strcmp(procName, "glXGetVideoSyncSGI") == 0)
+        return hook_GlxGetVideoSync;
+    if (strcmp(procName, "glXWaitVideoSyncSGI") == 0)
+        return hook_GlxWaitVideoSync;
+
     void *proc = NULL;
 
     proc = GLHooks_GetProcAddress(procName);
@@ -205,6 +240,63 @@ void *hook_GlxGetProcAddress(const char *procName)
 
     log_debug(plfBridges, "GLXBridge::GetProcAddress: Missing wrapper for '%s'", procName);
     return NULL;
+}
+
+static bool useLimiterVideoSync;
+
+void glx_use_limiter_video_sync(void)
+{
+    useLimiterVideoSync = true;
+}
+
+int hook_GlxGetVideoSync(unsigned *count)
+{
+    if (!count)
+        return 6; /* GLX_BAD_VALUE */
+    if (useLimiterVideoSync)
+    {
+        *count = (unsigned)fpsLimiterVideoSyncCount();
+        return 0;
+    }
+    DWM_TIMING_INFO timing = {.cbSize = sizeof(timing)};
+    if (SUCCEEDED(DwmGetCompositionTimingInfo(NULL, &timing)))
+        *count = (unsigned)timing.cRefresh;
+    else
+        *count = (unsigned)(GetTickCount64() * 60 / 1000);
+    return 0;
+}
+
+int hook_GlxWaitVideoSync(int divisor, int remainder, unsigned *count)
+{
+    if (!count || divisor <= 0 || remainder < 0 || remainder >= divisor)
+        return 6; /* GLX_BAD_VALUE */
+    uint64_t startFrame = 0;
+    unsigned start, current;
+    if (useLimiterVideoSync)
+    {
+        startFrame = fpsLimiterVideoSyncCount();
+        start = (unsigned)startFrame;
+    }
+    else
+        hook_GlxGetVideoSync(&start);
+    unsigned step = ((unsigned)remainder + (unsigned)divisor - start % (unsigned)divisor) % (unsigned)divisor;
+    if (!step)
+        step = (unsigned)divisor;
+    if (useLimiterVideoSync)
+    {
+        fpsLimiterWaitVideoSync(startFrame + step);
+        *count = start + step;
+        return 0;
+    }
+    do
+    {
+        DwmFlush();
+        hook_GlxGetVideoSync(&current);
+        if (current - start < step)
+            Sleep(1);
+    } while (current - start < step);
+    *count = start + step;
+    return 0;
 }
 
 const char *hook_GlxQueryExtensionsString(Display *dpy, int screen)
@@ -240,6 +332,38 @@ GLXDrawable hook_GlxGetCurrentDrawable()
     if (currentContext == (HGLRC)g_GLContext)
         return 1;
     return (GLXDrawable)g_Window;
+}
+
+void hook_GlxCopyContext(Display *dpy, GLXContext source, GLXContext destination, unsigned long mask)
+{
+    if (!wglCopyContext((HGLRC)source, (HGLRC)destination, mask))
+        log_warn(plfGUI, "glXCopyContext failed: %s", getErrorString());
+}
+
+int hook_GlxQueryContext(Display *dpy, GLXContext context, int attribute, int *value)
+{
+    if (!context || !value)
+        return 5; /* GLX_BAD_CONTEXT */
+    switch (attribute)
+    {
+        case GLX_FBCONFIG_ID:
+            *value = g_DesiredFBConfig.pixel_format;
+            return 0;
+        case 0x800C: /* GLX_SCREEN */
+            *value = 0;
+            return 0;
+        case GLX_RENDER_TYPE:
+            *value = 0x8014; /* GLX_RGBA_TYPE */
+            return 0;
+        default:
+            return 2; /* GLX_BAD_ATTRIBUTE */
+    }
+}
+
+void hook_GlxWaitGL(void)
+{
+    if (wglGetCurrentContext())
+        glFinish();
 }
 
 int hook_GlxIsDirect(Display *dpy, GLXContext ctx)
@@ -443,8 +567,32 @@ GLXContext hook_GlxCreateNewContext(Display *dpy, GLXFBConfig config, int render
     HDC hdc = GetDC(g_Window);
     
     HGLRC hShareContext = share_list != NULL ? (HGLRC)share_list : NULL;
+    if (hShareContext == g_GLContext && shareAnchor)
+        hShareContext = shareAnchor;
 
-    HGLRC ctx = wglCreateContext(hdc);
+    /* GLX permits sharing with a context that is current on a different thread. */
+    const int attributes[] = {0};
+    HGLRC ctx = NULL;
+    if (hShareContext && createContextAttribs)
+    {
+        HGLRC bootstrap = NULL;
+        if (!wglGetCurrentContext())
+        {
+            bootstrap = wglCreateContext(hdc);
+            if (bootstrap)
+                wglMakeCurrent(hdc, bootstrap);
+        }
+        ctx = createContextAttribs(hdc, hShareContext, attributes);
+        if (bootstrap)
+        {
+            if (wglGetCurrentContext() == bootstrap)
+                wglMakeCurrent(NULL, NULL);
+            wglDeleteContext(bootstrap);
+        }
+    }
+    bool sharedAtCreation = ctx != NULL;
+    if (!ctx)
+        ctx = wglCreateContext(hdc);
     if (!ctx)
     {
         log_error(plfGUI, "Failed to create GL context: %s", getErrorString());
@@ -452,7 +600,8 @@ GLXContext hook_GlxCreateNewContext(Display *dpy, GLXFBConfig config, int render
         return NULL;
     }
 
-    if (hShareContext)
+    bool shared = sharedAtCreation;
+    if (hShareContext && !sharedAtCreation)
     {
         HGLRC cur = wglGetCurrentContext();
         HDC  curDC = wglGetCurrentDC();
@@ -462,15 +611,19 @@ GLXContext hook_GlxCreateNewContext(Display *dpy, GLXFBConfig config, int render
          * be non-current, which the unbind above guarantees. Skipping it when
          * nothing was current left the new context without the engine's
          * textures (black rendering in the second context). */
-        if (!wglShareLists(hShareContext, ctx))
+        shared = wglShareLists(hShareContext, ctx);
+        if (!shared)
             log_error(plfGUI, "wglShareLists failed: %s", getErrorString());
         if (cur != NULL)
             wglMakeCurrent(curDC, cur);
     }
 
+    if (shared)
+        GLHooks_EnableSharedFramebufferUpdates();
+
     ReleaseDC(g_Window, hdc);
     log_info(plfGUI, "Created GL context: %p (shared=%d)", ctx,
-             hShareContext ? 1 : 0);
+             shared ? 1 : 0);
     return (GLXContext)ctx;
 }
 
@@ -481,13 +634,18 @@ GLXContext hook_GlxCreateContextWithConfigSGIX(Display *dpy, GLXFBConfig config,
 
 void hook_GlxSwapBuffers(Display *dpy, GLXDrawable drawable)
 {
+    frameStall_onPresent();
     processEvents();
 
     irOnSwap(msGetSinkFBO()); /* guarantee the sink/composite FBO is scaled */
     msOnSwap();               /* resolve the sink FBO if the engine presented it dirty */
+    uint64_t waitStarted = frameStall_begin();
     fpsLimiter();
+    frameStall_end(STALL_WAIT, waitStarted, 0, NULL);
     frameTimeLog_beforeSwap();
+    uint64_t swapStarted = frameStall_begin();
     SwapBuffers(g_WindowDC);
+    frameStall_end(STALL_SWAP, swapStarted, 0, NULL);
     frameTimeLog_afterSwap();
 }
 

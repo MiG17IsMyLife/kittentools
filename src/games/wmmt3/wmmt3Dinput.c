@@ -1,14 +1,15 @@
-/* WMMT3 STRPCB effects. Deliberately separate from the ID4/5 adapter. */
+/* DirectInput effects driven by the WMMT3 V315 steering board. */
 #define DIRECTINPUT_VERSION 0x0800
 #include <dinput.h>
 #include <string.h>
 #include <stdlib.h>
 #include "wmmt3Dinput.h"
-#include "../../input/idas_di.h"
+#include "../../input/wheel.h"
+#include "../../input/steeringEffects.h"
 #include "../../config/config.h"
 #include "wmmt3Config.h"
 #include "../../log/log.h"
-#include "../../devices/strpcb.h"
+#include "../../devices/v315.h"
 
 static IDirectInputEffect *spring_fx, *damper_fx, *reflect_fx;
 static bool autocenter_saved;
@@ -32,63 +33,23 @@ static LONG center_offset(const uint8_t frame[10])
     return (LONG)(center * 20000 / 1023) - 10000;
 }
 
-static void release_effect(IDirectInputEffect **effect)
-{
-    if (*effect) {
-        IDirectInputEffect_Stop(*effect);
-        IDirectInputEffect_Release(*effect);
-        *effect = NULL;
-    }
-}
-
 static bool update_effect(IDirectInputDevice8A *dev, IDirectInputEffect **effect,
                           REFGUID guid, void *params, DWORD size)
 {
-    DWORD axis = DIJOFS_X;
-    LONG direction = DI_FFNOMINALMAX;
-    DIEFFECT fx;
-    memset(&fx, 0, sizeof(fx));
-    fx.dwSize = sizeof(fx);
-    fx.dwFlags = DIEFF_CARTESIAN | DIEFF_OBJECTOFFSETS;
-    fx.dwDuration = INFINITE;
-    fx.dwGain = DI_FFNOMINALMAX;
-    fx.dwTriggerButton = DIEB_NOTRIGGER;
-    fx.cAxes = 1;
-    fx.rgdwAxes = &axis;
-    fx.rglDirection = &direction;
-    fx.cbTypeSpecificParams = size;
-    fx.lpvTypeSpecificParams = params;
-
-    HRESULT hr;
-    if (*effect) {
-        hr = IDirectInputEffect_SetParameters(*effect, &fx, DIEP_TYPESPECIFICPARAMS);
-        if (SUCCEEDED(hr)) {
-            DWORD status = 0;
-            hr = IDirectInputEffect_GetEffectStatus(*effect, &status);
-            if (SUCCEEDED(hr) && (status & DIEGES_PLAYING)) return true;
-            hr = IDirectInputEffect_Start(*effect, 1, 0);
-            if (SUCCEEDED(hr)) return true;
-        }
-        release_effect(effect);
-    }
-    hr = IDirectInputDevice8_CreateEffect(dev, guid, &fx, effect, NULL);
-    if (SUCCEEDED(hr)) hr = IDirectInputEffect_Start(*effect, 1, 0);
-    if (FAILED(hr)) {
-        release_effect(effect);
-        log_debug(plfWmmt3, "STRPCB DirectInput effect failed: %08x", (unsigned int)hr);
-        return false;
-    }
-    return true;
+    HRESULT hr = steering_effect_update(dev, effect, guid, params, size, INFINITE);
+    if (FAILED(hr))
+        log_debug(plfWmmt3, "V315 DirectInput effect failed: %08x", (unsigned int)hr);
+    return SUCCEEDED(hr);
 }
 
 void wmmt3_di_ffb_apply(const uint8_t frame[10], bool running)
 {
-    IDirectInputDevice8A *dev = idas_di_ffb_device();
+    IDirectInputDevice8A *dev = wheel_ffb_device();
     if (!dev) return;
     if (!running) {
-        release_effect(&spring_fx);
-        release_effect(&damper_fx);
-        release_effect(&reflect_fx);
+        steering_effect_release(&spring_fx);
+        steering_effect_release(&damper_fx);
+        steering_effect_release(&reflect_fx);
         return;
     }
 
@@ -118,7 +79,7 @@ void wmmt3_di_ffb_apply(const uint8_t frame[10], bool running)
     spring.lDeadBand = dead_band * 10; /* retain the existing per-mille convention */
     if (spring.lPositiveCoefficient)
         update_effect(dev, &spring_fx, &GUID_Spring, &spring, sizeof(spring));
-    else release_effect(&spring_fx);
+    else steering_effect_release(&spring_fx);
 
     DICONDITION damper;
     memset(&damper, 0, sizeof(damper));
@@ -127,7 +88,7 @@ void wmmt3_di_ffb_apply(const uint8_t frame[10], bool running)
     /* Do not introduce resistance when the game requests zero viscosity. */
     if (damper.lPositiveCoefficient)
         update_effect(dev, &damper_fx, &GUID_Damper, &damper, sizeof(damper));
-    else release_effect(&damper_fx);
+    else steering_effect_release(&damper_fx);
 
     int reflect = (int8_t)frame[8];
     if (Wmmt3Config.ffb_invert) reflect = -reflect;
@@ -136,13 +97,13 @@ void wmmt3_di_ffb_apply(const uint8_t frame[10], bool running)
     DICONSTANTFORCE force = {reflect * gain(Wmmt3Config.ffb_constant_force) / 127};
     if (force.lMagnitude)
         update_effect(dev, &reflect_fx, &GUID_ConstantForce, &force, sizeof(force));
-    else release_effect(&reflect_fx);
+    else steering_effect_release(&reflect_fx);
 }
 
 void wmmt3_di_ffb_close(void)
 {
     wmmt3_di_ffb_apply(NULL, false);
-    IDirectInputDevice8A *dev = idas_di_ffb_device();
+    IDirectInputDevice8A *dev = wheel_ffb_device();
     if (dev && autocenter_saved) {
         DIPROPDWORD prop;
         memset(&prop, 0, sizeof(prop));
@@ -231,7 +192,7 @@ void wmmt3_di_ffb_motor(bool running)
 bool wmmt3_di_ffb_init(void)
 {
     if (InterlockedCompareExchange(&ready, 0, 0)) return !closing;
-    if (!Wmmt3Config.ffb_enable || !idas_di_ffb_device()) return false;
+    if (!Wmmt3Config.ffb_enable || !wheel_ffb_device()) return false;
     InitializeCriticalSection(&state_lock);
     wake_event = CreateEvent(NULL, FALSE, FALSE, NULL);
     if (!wake_event) {
@@ -247,6 +208,6 @@ bool wmmt3_di_ffb_init(void)
     InterlockedExchange(&ready, 1);
     atexit(shutdown_worker);
     SetConsoleCtrlHandler(console_ctrl, TRUE);
-    strpcb_set_frame_sink(on_frame);
+    v315_set_frame_sink(on_frame);
     return true;
 }

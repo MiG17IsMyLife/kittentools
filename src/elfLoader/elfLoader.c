@@ -5,6 +5,7 @@
 
 #include "elfLoader.h"
 #include "elf32.h"
+#include "elfTls.h"
 #include "collections.h"
 #include "memory.h"
 #include "symbol.h"
@@ -157,13 +158,13 @@ void pre_reserve_address_space(const char *path)
 /*  Load                                                                 */
 /* ===================================================================== */
 
-bool load(ElfLoader *loader, const char *path)
+static bool load_image(ElfLoader *loader, const char *path, const void *data, size_t size)
 {
     strncpy(loader->path, path, sizeof(loader->path) - 1);
     loader->path[sizeof(loader->path) - 1] = '\0';
 
-    /* ParseElf */
-    if (!load_elf32(&loader->elf, path))
+    bool parsed = data ? load_elf32_from_memory(&loader->elf, data, size) : load_elf32(&loader->elf, path);
+    if (!parsed)
     {
         log_error(plfELFLoader, "Failed to parse ELF file: %s", path);
         return false;
@@ -189,7 +190,7 @@ bool load(ElfLoader *loader, const char *path)
         g_MainLoader = loader;
     }
 
-    if (!map_segments_to_memory(loader))
+    if (!map_segments_to_memory(loader) || !elf_tls_register(loader))
         return false;
 
     if (!export_symbols(loader))
@@ -207,7 +208,17 @@ bool load(ElfLoader *loader, const char *path)
     loader->initArraySize = dyn.initArraySize;
     loader->pltGotAddr    = dyn.pltGotAddr;
 
-    bool ok = load_dependencies(loader, &dyn) && process_relocations_with(loader, &dyn);
+    bool ok = load_dependencies(loader, &dyn);
+    if (ok)
+    {
+        /* The libraries this one needs have been relocated by now; count this module's own. */
+        symres_take_unresolved_count();
+        ok = process_relocations_with(loader, &dyn);
+        unsigned unresolved = symres_take_unresolved_count();
+        if (unresolved)
+            log_warn(plfELFLoader, "%s: %u symbols are not provided; a call to one of them stops the game "
+                                   "(their names are in the debug log)", path, unresolved);
+    }
     free_dynamic_info(&dyn);
     if (!ok)
         return false;
@@ -216,6 +227,11 @@ bool load(ElfLoader *loader, const char *path)
         register_eh_frame(loader);
 
     return true;
+}
+
+bool load(ElfLoader *loader, const char *path)
+{
+    return load_image(loader, path, NULL, 0);
 }
 
 static void set_guest_library_dir(const char *elfPath)
@@ -456,49 +472,111 @@ static bool find_guest_library(const char *name, char *out, size_t outSize)
            find_guest_library_by_soname(name, out, outSize);
 }
 
-static bool load_guest_library(const char *name)
+static ElfLoader *load_guest_library_image(const char *path, const void *data, size_t size)
 {
-    if (!g_GuestLibDirSet)
-        return false;
-
-    char path[MAX_PATH];
-    if (!find_guest_library(name, path, sizeof(path)))
-        return false;
-
     for (size_t i = 0; i < g_GuestLibCount; ++i)
     {
         if (_stricmp(g_GuestLibs[i]->path, path) == 0)
-            return true;
+            return g_GuestLibs[i]->loadFailed ? NULL : g_GuestLibs[i];
     }
 
     if (g_GuestLibCount >= MAX_GUEST_LIBS)
     {
         log_error(plfELFLoader, "Too many guest libraries, not loading %s", path);
-        return false;
+        return NULL;
     }
 
     ElfLoader *lib = create();
     if (!lib)
-        return false;
+        return NULL;
     lib->isGuestLib = true;
     strncpy(lib->path, path, sizeof(lib->path) - 1);
     g_GuestLibs[g_GuestLibCount++] = lib;
 
     symres_enable_guest_runtime();
 
-    const char *fileName = path + strlen(g_GuestLibDir) + 1;
-    if (strcmp(fileName, name) == 0)
-        log_info(plfELFLoader, "Loading guest library %s", path);
-    else
-        log_info(plfELFLoader, "Loading guest library %s for %s", path, name);
-    if (!load(lib, path))
+    log_info(plfELFLoader, "Loading guest library %s", path);
+    if (!load_image(lib, path, data, size))
     {
         log_error(plfELFLoader, "Failed to load guest library %s", path);
-        return false;
+        lib->loadFailed = true;
+        return NULL;
     }
 
     g_GuestInitOrder[g_GuestInitCount++] = lib;
-    return true;
+    return lib;
+}
+
+static bool load_guest_library(const char *name)
+{
+    char path[MAX_PATH];
+    if (g_GuestLibDirSet && find_guest_library(name, path, sizeof(path)))
+        return load_guest_library_image(path, NULL, 0) != NULL;
+
+#ifdef KITTEN_EMBED_ES1_LIBS
+    static const struct
+    {
+        const char *soname;
+        WORD id;
+    } libraries[] = {
+#include "es1GuestLibraries.inc"
+    };
+    WORD id = 0;
+    for (size_t i = 0; i < sizeof(libraries) / sizeof(libraries[0]); ++i)
+    {
+        if (strcmp(libraries[i].soname, name) == 0)
+        {
+            id = libraries[i].id;
+            break;
+        }
+    }
+    if (!id)
+        return false;
+
+    /* Executable resources stay mapped for the life of the process. */
+    HRSRC entry = FindResourceA(NULL, MAKEINTRESOURCEA(id), RT_RCDATA);
+    if (!entry)
+        return false;
+
+    DWORD size = SizeofResource(NULL, entry);
+    HGLOBAL resource = LoadResource(NULL, entry);
+    const void *data = resource ? LockResource(resource) : NULL;
+    if (!data || !size)
+        return false;
+
+    snprintf(path, sizeof(path), "kitten.exe:%s", name);
+    return load_guest_library_image(path, data, size) != NULL;
+#else
+    return false;
+#endif
+}
+
+ElfLoader *elf_open_guest_library(const char *path)
+{
+    FILE *file = fopen(path, "rb");
+    if (!file)
+        return NULL;
+    Elf32_Ehdr header;
+    bool readHeader = fread(&header, sizeof(header), 1, file) == 1;
+    fclose(file);
+    if (!readHeader || memcmp(header.e_ident, "\x7f" "ELF", 4) != 0 ||
+        header.e_ident[EI_CLASS] != ELFCLASS32 || header.e_ident[EI_DATA] != ELFDATA2LSB ||
+        header.e_type != ET_DYN || header.e_machine != EM_386)
+        return NULL;
+    ElfLoader *loader = load_guest_library_image(path, NULL, 0);
+    if (loader)
+        elf_run_guest_initializers();
+    return loader;
+}
+
+bool elf_is_guest_library(const void *handle)
+{
+    for (size_t i = 0; i < g_GuestLibCount; ++i)
+    {
+        if (g_GuestLibs[i] == handle)
+            return !g_GuestLibs[i]->loadFailed;
+    }
+    return false;
 }
 
 size_t elf_patch_writable_code_stubs(const char *prefix, void *(*resolver)(const char *name))
@@ -633,33 +711,41 @@ void *elf_interpose_import(const char *name, void *replacement)
     return previous;
 }
 
+void *elf_guest_library_symbol(const ElfLoader *lib, const char *name)
+{
+    size_t dynSymIdx = find_section_by_type(&lib->elf, SHT_DYNSYM);
+    if (dynSymIdx == (size_t)-1)
+        return NULL;
+
+    const char *strTab = NULL;
+    size_t strTabSize = 0;
+    size_t symCount = 0;
+    const Elf32_Sym *symArr = get_symbol_array(&lib->elf, get_section(&lib->elf, dynSymIdx),
+                                               &symCount, &strTab, &strTabSize);
+    if (!symArr || !strTab)
+        return NULL;
+
+    for (size_t k = 0; k < symCount; ++k)
+    {
+        const Elf32_Sym *sym = &symArr[k];
+        unsigned char bind = ELF32_ST_BIND(sym->st_info);
+        if (sym->st_shndx == 0 || sym->st_value == 0 || sym->st_name >= strTabSize ||
+            ELF32_ST_TYPE(sym->st_info) == STT_TLS ||
+            !(bind == STB_GLOBAL || bind == STB_WEAK || bind == 10))
+            continue;
+        if (strcmp(strTab + sym->st_name, name) == 0)
+            return (void *)(uintptr_t)(sym->st_value + lib->loadBias);
+    }
+    return NULL;
+}
+
 void *elf_lookup_guest_library_symbol(const char *name)
 {
     for (size_t i = 0; i < g_GuestInitCount; ++i)
     {
-        ElfLoader *lib = g_GuestInitOrder[i];
-        size_t dynSymIdx = find_section_by_type(&lib->elf, SHT_DYNSYM);
-        if (dynSymIdx == (size_t)-1)
-            continue;
-
-        const char *strTab = NULL;
-        size_t strTabSize = 0;
-        size_t symCount = 0;
-        const Elf32_Sym *symArr = get_symbol_array(&lib->elf, get_section(&lib->elf, dynSymIdx),
-                                                   &symCount, &strTab, &strTabSize);
-        if (!symArr || !strTab)
-            continue;
-
-        for (size_t k = 0; k < symCount; ++k)
-        {
-            const Elf32_Sym *sym = &symArr[k];
-            unsigned char bind = ELF32_ST_BIND(sym->st_info);
-            if (sym->st_shndx == 0 || sym->st_value == 0 || sym->st_name >= strTabSize ||
-                !(bind == STB_GLOBAL || bind == STB_WEAK || bind == 10))
-                continue;
-            if (strcmp(strTab + sym->st_name, name) == 0)
-                return (void *)(uintptr_t)(sym->st_value + lib->loadBias);
-        }
+        void *address = elf_guest_library_symbol(g_GuestInitOrder[i], name);
+        if (address)
+            return address;
     }
     return NULL;
 }
@@ -852,7 +938,7 @@ static bool load_dependencies(ElfLoader *loader, const DynInfo *dyn)
         if (symres_is_library_registered(str))
             symres_load_needed_library(str);
         else if (!load_guest_library(str))
-            log_warn(plfELFLoader, "%s needs %s, but it is neither bridged nor in %s; its symbols stay unresolved",
+            log_warn(plfELFLoader, "%s needs %s, but it is neither bridged, embedded, nor in %s; its symbols are not provided",
                      loader->path, str, g_GuestLibDir);
     }
     return true;
@@ -969,6 +1055,57 @@ static void free_dynamic_info(DynInfo *dyn)
 #ifndef DT_RELR
 #define DT_RELR 36
 #endif
+
+static bool find_tls_definition(const ElfLoader *loader, const char *name, uint32_t *value)
+{
+    if (!loader || !loader->tlsModule)
+        return false;
+
+    const ElfFile *elf = &loader->elf;
+    size_t section = find_section_by_type(elf, SHT_DYNSYM);
+    if (section == (size_t)-1)
+        return false;
+
+    size_t count = 0, stringsSize = 0;
+    const char *strings = NULL;
+    const Elf32_Sym *symbols = get_symbol_array(elf, get_section(elf, section), &count, &strings, &stringsSize);
+    if (!symbols || !strings)
+        return false;
+
+    for (size_t i = 0; i < count; ++i)
+    {
+        const Elf32_Sym *symbol = &symbols[i];
+        if (ELF32_ST_TYPE(symbol->st_info) == STT_TLS &&
+            ELF32_ST_BIND(symbol->st_info) != STB_LOCAL && symbol->st_shndx != 0 &&
+            symbol->st_name < stringsSize && strcmp(name, strings + symbol->st_name) == 0)
+        {
+            *value = symbol->st_value;
+            return true;
+        }
+    }
+    return false;
+}
+
+static uint32_t resolve_tls_symbol(const ElfLoader *loader, const Elf32_Sym *symbol,
+                                   const char *name, uint32_t *value)
+{
+    *value = 0;
+    if (!symbol)
+        return loader->tlsModule;
+    if (symbol->st_shndx != 0)
+    {
+        *value = symbol->st_value;
+        return loader->tlsModule;
+    }
+    if (find_tls_definition(g_MainLoader, name, value))
+        return g_MainLoader->tlsModule;
+    for (size_t i = 0; i < g_GuestLibCount; ++i)
+    {
+        if (find_tls_definition(g_GuestLibs[i], name, value))
+            return g_GuestLibs[i]->tlsModule;
+    }
+    return 0;
+}
 
 static bool process_relocations_with(ElfLoader *loader, const DynInfo *dyn)
 {
@@ -1103,6 +1240,25 @@ static bool process_relocations_with(ElfLoader *loader, const DynInfo *dyn)
 
             uint8_t *targetAddr = (uint8_t *)(uintptr_t)(offset + loader->loadBias);
             uint32_t *patchAddr = (uint32_t *)targetAddr;
+
+            if (type == R_386_NONE)
+                continue;
+
+            if (type == R_386_TLS_DTPMOD32 || type == R_386_TLS_DTPOFF32)
+            {
+                const Elf32_Sym *tlsSymbol = symArr && symbolIdx < symCount && symbolIdx != 0
+                    ? &symArr[symbolIdx] : NULL;
+                uint32_t tlsOffset;
+                uint32_t module = resolve_tls_symbol(loader, tlsSymbol, symbolName, &tlsOffset);
+                if (!module && (!tlsSymbol || ELF32_ST_BIND(tlsSymbol->st_info) != STB_WEAK))
+                {
+                    log_error(plfELFLoader, "Cannot resolve TLS relocation for %s in %s", symbolName, loader->path);
+                    ptrMap_Destroy(&relrPatched);
+                    return false;
+                }
+                *patchAddr = type == R_386_TLS_DTPMOD32 ? module : tlsOffset;
+                continue;
+            }
 
             if (type == R_386_RELATIVE)
             {

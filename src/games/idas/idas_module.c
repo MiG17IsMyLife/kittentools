@@ -10,7 +10,6 @@
 #include "../devices/motorboard.h"
 #include "../devices/eeprom.h"
 #include "../devices/device.h"
-#include "../devices/strpcb.h"
 #include "../graphics/gpuCompat.h"
 #include "../log/log.h"
 #include "../hooks/amLib.h"

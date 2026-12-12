@@ -13,6 +13,8 @@ typedef struct GameModule {
      * own settings (NULL = none), which are read once the game is recognised. */
     unsigned sharedConfig;
     const ConfigTable *config;
+    /* Optional fallbacks from an older layout, read before kitten/config.ini. */
+    const char *legacyConfigPath;
     /* The GROUP()s of its own settings that the version with this CRC has (NULL = it has no GROUP()). */
     unsigned (*configGroups)(uint32_t crc32);
     /* GpuCompatFeature mask (graphics/gpuCompat.h) of the workarounds its renderer needs on

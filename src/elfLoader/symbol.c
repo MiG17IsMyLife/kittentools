@@ -78,6 +78,9 @@ void handle_unresolved_symbol(const char *symbolName, void *callerAddress)
     ExitProcess(1);
 }
 
+/* Symbols that got a crash stub since the count was last taken. */
+static unsigned g_UnresolvedCount;
+
 static void *create_unresolved_stub(const char *symbolName)
 {
     static uint8_t *currentBlock = NULL;
@@ -177,7 +180,6 @@ void symres_init(void)
     symbol_register("strstr",        strstr, NULL);
     symbol_register("strtol",        strtol, NULL);
     symbol_register("strtod",        strtod, NULL);
-    symbol_register("strerror",      strerror, NULL);
     symbol_register("strtok",        strtok, NULL);
     symbol_register("strtok_r",      strtok_r, NULL);
     symbol_register("strncat",       strncat, NULL);
@@ -402,8 +404,17 @@ void *symres_resolve_symbol(const char *symbolName)
         return originalAddr;
     }
 
-    log_warn(plfSymbolResolv, "Symbol not found: %s. Generating crash stub.", symbolName);
+    /* The loader reports how many each module is left with (symres_take_unresolved_count). */
+    ++g_UnresolvedCount;
+    log_debug(plfSymbolResolv, "Symbol not found: %s. Generating crash stub.", symbolName);
     return create_unresolved_stub(symbolName);
+}
+
+unsigned symres_take_unresolved_count(void)
+{
+    unsigned count = g_UnresolvedCount;
+    g_UnresolvedCount = 0;
+    return count;
 }
 
 void *symres_resolve_symbol_in_shared_libs(const char *symbolName)

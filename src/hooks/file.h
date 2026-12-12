@@ -27,6 +27,7 @@ extern "C" {
 #endif
 
 int hook_mkdir(const char *path, mode_t mode);
+void hook_sync(void);
 int hook_open(const char *pathname, int flags, ...);
 int hook_open64(const char *pathname, int flags, ...);
 int hook_write(int fd, const void *buf, size_t count);
@@ -47,7 +48,15 @@ const char *mapGuestTmpPath(const char *path, char buffer[KITTEN_PATH_MAX]);
 FILE *hook_fdopen(int fd, const char *mode);
 
 void file_use_linux_binary_semantics(bool enable);
+void file_use_native_directories(bool enable);
 void file_redirect_path(const char *guestPath, const char *hostPath);
+
+/* Serves every guest path under guestDirectory ("/etc/ssl/certs/") from
+ * hostDirectory, for open, fopen and stat. Returns false when the table is
+ * full or the arguments are not usable. */
+bool file_map_directory(const char *guestDirectory, const char *hostDirectory);
+/* The host path for a guest path under a mapped directory, or NULL. */
+const char *file_mapped_directory_path(const char *pathname, char buffer[KITTEN_PATH_MAX]);
 
 typedef struct
 {

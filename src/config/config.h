@@ -5,7 +5,6 @@
 #include <stddef.h>
 
 #define CONFIG_PATH "kitten/config.ini"
-#define IDAS_CONFIG_PATH "idas.ini"
 
 #define MAX_PATH_LENGTH 1024
 #define INPUT_STRING_LENGTH 256
@@ -40,7 +39,8 @@ typedef enum
 {
     SEGA_TYPE_1,
     SEGA_TYPE_3,
-    NAMCO_FCA1
+    NAMCO_FCA1,
+    NAMCO_NA_JV
 } JVSIOType;
 
 /* The parts of config.def (its GROUP() lines). A game names the ones it uses in its GameModule and
@@ -69,9 +69,7 @@ typedef enum
     CONFIG_ITEM_BOOL,
     CONFIG_ITEM_INT,
     CONFIG_ITEM_HEX,
-    CONFIG_ITEM_IPV4,
-    CONFIG_ITEM_RENAMED_INT,
-    CONFIG_ITEM_RENAMED_STR
+    CONFIG_ITEM_IPV4
 } ConfigItemType;
 
 /* One line of a settings definition (.def): a setting, or what stands around it in the file. */
@@ -87,6 +85,7 @@ typedef struct ConfigItem
     const char *defaultStr;
     int defaultInt;
     unsigned int defaultIpv4;
+    bool renamed;
 } ConfigItem;
 
 /* The settings of one definition and where their values are kept. */
@@ -109,8 +108,9 @@ extern config_t Config;
 
 /* Reads the settings of config.def from kitten/config.ini. */
 void load_config();
-/* Reads a game's own settings from kitten/config.ini. */
-void config_read_table(const ConfigTable *table);
+void config_apply_display_resolution(void);
+/* Reads a game's settings from kitten/config.ini, with an optional older file as a fallback. */
+void config_read_table(const ConfigTable *table, const char *legacyPath);
 /* A game's table and which of its GROUP()s to write. What it holds outside any GROUP() is always written. */
 typedef struct ConfigSelection
 {

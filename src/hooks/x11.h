@@ -3,6 +3,18 @@
 #include <stdbool.h>
 #include "x11types.h"
 
+Window hook_XRootWindow(Display *dpy, int screen);
+int hook_XGetWindowAttributes(Display *dpy, Window window, XWindowAttributes *attributes);
+int hook_XMoveResizeWindow(Display *dpy, Window window, int x, int y, unsigned width, unsigned height);
+int hook_XRaiseWindow(Display *dpy, Window window);
+int hook_XChangeProperty(Display *dpy, Window window, Atom property, Atom type, int format,
+                         int mode, const unsigned char *data, int elements);
+void *hook_XCreateGC(Display *dpy, Drawable drawable, unsigned long mask, const void *values);
+int hook_XFreeGC(Display *dpy, void *context);
+Pixmap hook_XCreatePixmap(Display *dpy, Drawable drawable, unsigned width, unsigned height, unsigned depth);
+int hook_XSetForeground(Display *dpy, void *context, unsigned long color);
+int hook_XFillRectangle(Display *dpy, Drawable drawable, void *context, int x, int y, unsigned width, unsigned height);
+
 
 // --- Display & Window Management ---
 Display *hook_XOpenDisplay(const char *name);
@@ -12,7 +24,7 @@ Window hook_XCreateWindow(Display *dpy, Window parent, int x, int y, unsigned in
                             unsigned int border_width, int depth, unsigned int class_type, void *visual, unsigned long valuemask,
                             XSetWindowAttributes *attributes);
 int hook_XDestroyWindow(Display *dpy, Window win);
-void hook_XMapWindow(Display *dpy, Window win);
+int hook_XMapWindow(Display *dpy, Window win);
 int hook_XMoveWindow(Display *dpy, Window win, int x, int y);
 int hook_XSync(Display *dpy, int discard);
 int hook_XFlush(Display *dpy);

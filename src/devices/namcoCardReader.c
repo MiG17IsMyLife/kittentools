@@ -11,7 +11,6 @@
 #include "namcoCardReader.h"
 #include "namcoCardPrint.h"
 #include "../config/config.h"
-#include "../games/wmmt3/wmmt3Config.h"
 #include "../log/log.h"
 
 #define STX 0x02
@@ -39,7 +38,6 @@ static bool g_haveCommand;
 static bool g_cardInside;
 static uint8_t g_tracks[TRACKS * TRACK_SIZE];
 static char g_cardPath[MAX_PATH];
-static bool g_insertKeyWasDown;
 static volatile LONG g_insertButtonPressed;
 
 void namcoCardReaderRequestInsert(void)
@@ -49,6 +47,7 @@ void namcoCardReaderRequestInsert(void)
     log_info(plfMisc, "Card reader: insert pressed%s", g_cardInside ? " (a card is already inside)" : "");
 }
 static bool g_insertRequested;
+static bool g_readWaiting; /* the read job in hand began with no card inside (WMMT4) */
 
 /* 38400 8E1: eleven bits per byte */
 #define BYTE_MS (11.0 * 1000.0 / 38400.0)
@@ -70,9 +69,24 @@ static double g_lineFreeAt;
 static double g_rxDoneAt;
 static double g_outputAt[1024];
 
+static NamcoCardReaderSettingsSource g_settingsSource;
+
+void namcoCardReaderSetSettingsSource(NamcoCardReaderSettingsSource source)
+{
+    g_settingsSource = source;
+}
+
+NamcoCardReaderSettings namcoCardReaderSettings(void)
+{
+    NamcoCardReaderSettings settings = {0};
+    if (g_settingsSource)
+        g_settingsSource(&settings);
+    return settings;
+}
+
 static bool timing(void)
 {
-    return Wmmt3Config.card_speed_emulation;
+    return namcoCardReaderSettings().speedEmulation;
 }
 
 static double now_ms(void)
@@ -113,7 +127,8 @@ static void unlock(void)
 
 static const char *card_dir(void)
 {
-    return Wmmt3Config.card_dir && *Wmmt3Config.card_dir ? Wmmt3Config.card_dir : "cards";
+    const char *dir = namcoCardReaderSettings().cardDir;
+    return dir && *dir ? dir : "cards";
 }
 
 static void card_path(const char *name, char *out, size_t outSize)
@@ -123,7 +138,8 @@ static void card_path(const char *name, char *out, size_t outSize)
 
 static void default_card_path(void)
 {
-    card_path(Wmmt3Config.card_file ? Wmmt3Config.card_file : "card.bin", g_cardPath, sizeof(g_cardPath));
+    const char *file = namcoCardReaderSettings().cardFile;
+    card_path(file ? file : "card.bin", g_cardPath, sizeof(g_cardPath));
 }
 
 static bool load_card(void)
@@ -227,7 +243,7 @@ static void queue(const uint8_t *bytes, size_t length)
     g_outputLength += length;
 }
 
-static bool busy_for(double ms)
+static bool busy_with(double ms, char r, char s)
 {
     if (!timing() || ms <= 0)
         return false;
@@ -239,10 +255,15 @@ static bool busy_for(double ms)
     }
     if (now < g_jobEnd)
     {
-        respond(g_command, card_position(), '0', '3', NULL, 0);
+        respond(g_command, r, '0', s, NULL, 0);
         return true;
     }
     return false;
+}
+
+static bool busy_for(double ms)
+{
+    return busy_with(ms, card_position(), '3');
 }
 
 static void respond(uint8_t command, char r, char p, char s, const uint8_t *data, size_t length)
@@ -276,26 +297,87 @@ static bool try_insert(void)
     if (g_cardInside)
         return true;
 
+    const NamcoCardReaderSettings settings = namcoCardReaderSettings();
     static DWORD lastAsk;
     DWORD now = GetTickCount();
-    if (!Wmmt3Config.card_auto_insert && (lastAsk == 0 || now - lastAsk > 2000))
+    if (!settings.autoInsert && (lastAsk == 0 || now - lastAsk > 2000))
         log_debug(plfMisc, "Card reader: the game is waiting for a card");
     lastAsk = now;
 
-    bool keyDown = Wmmt3Config.card_key && (GetAsyncKeyState(Wmmt3Config.card_key) & 0x8000);
-    bool pressed = keyDown && !g_insertKeyWasDown;
-    g_insertKeyWasDown = keyDown;
+    /* The game's input code says when the player pushes the card in (namcoCardReaderRequestInsert).
+     * A push counts for one second: the reader does not take a card the game is not asking for. */
     LONG pressedAt = InterlockedExchange(&g_insertButtonPressed, 0);
-    if (pressedAt && (DWORD)GetTickCount() - (DWORD)pressedAt < 1000)
-        pressed = true;
+    bool pressed = pressedAt && (DWORD)GetTickCount() - (DWORD)pressedAt < 1000;
 
-    if ((pressed || Wmmt3Config.card_auto_insert) && load_card())
+    if ((pressed || settings.autoInsert) && load_card())
     {
         g_cardInside = true;
         g_cardFresh = true;
         card_print_card_inserted(g_cardPath, false);
     }
     return g_cardInside;
+}
+
+/* What a read does when no card is inside. */
+typedef enum
+{
+    NO_CARD_ENDS_THE_JOB,    /* "no card" at once */
+    NO_CARD_ASKS_FOR_INSERT, /* WMMT3: "no card" at once; the card is taken when the player inserts it */
+    NO_CARD_KEEPS_WAITING,   /* WMMT4: the job stays open with the waiting status until a card comes */
+} ReadWithoutCard;
+
+static ReadWithoutCard read_without_card(const uint8_t *d, size_t n)
+{
+    if (n >= 1 && d[0] == '2')
+        return NO_CARD_ASKS_FOR_INSERT;
+    /* WMMT4's terminal asks for the read first and the player inserts the card after
+     * (CMCard::waitRead sends "0","1","6"). Read from the WMMT5 EXP debug build, which has the same
+     * classes. */
+    if (n >= 1 && d[0] == '0' && namcoCardReaderSettings().readWaitsForCard)
+        return NO_CARD_KEEPS_WAITING;
+    return NO_CARD_ENDS_THE_JOB;
+}
+
+/* The read command. Returns false while the job goes on: the game asks again with ENQ. */
+static bool answer_read(const uint8_t *d, size_t n)
+{
+    if (!g_cardInside)
+    {
+        ReadWithoutCard withoutCard = read_without_card(d, n);
+        if (withoutCard == NO_CARD_ENDS_THE_JOB)
+        {
+            respond(0x33, '0', '0', '0', NULL, 0);
+            return true;
+        }
+        g_insertRequested = true;
+        g_readWaiting = withoutCard == NO_CARD_KEEPS_WAITING;
+        if (!try_insert())
+        {
+            if (g_readWaiting)
+            {
+                /* The game expects "0","0","4" while the job waits (CMCard::isWaitRead; in that
+                 * state clCardPrinter::exec lets a cancel through), and it keeps sending ENQ. */
+                respond(0x33, '0', '0', '4', NULL, 0);
+                return false;
+            }
+            /* Done, no card: a busy reply makes requestInsertCancel() refuse and NO hangs. */
+            respond(0x33, '0', '0', '0', NULL, 0);
+            return true;
+        }
+    }
+
+    /* What the real reader answers while the card of a waiting job is drawn in is a guess
+     * (推測): the waiting status is kept until the tracks are ready, because isWaitRead takes
+     * any other unfinished status for a fault. */
+    if (g_readWaiting ? busy_with(INSERT_MS, '0', '4') : busy_for(g_cardFresh ? INSERT_MS : READ_MS))
+        return false;
+    g_readWaiting = false;
+    g_cardFresh = false;
+    g_insertRequested = false;
+    size_t first;
+    size_t length = track_span(n >= 3 ? d[2] - '0' : 6, &first);
+    respond(0x33, card_position(), '0', '0', g_tracks + first, length);
+    return true;
 }
 
 static void answer_enquiry(void)
@@ -325,34 +407,9 @@ static void answer_enquiry(void)
     switch (g_command)
     {
         case 0x33: /* read */
-        {
-            if (!g_cardInside)
-            {
-                if (n >= 1 && d[0] == '2')
-                {
-                    g_insertRequested = true;
-                    if (!try_insert())
-                    {
-                        /* Done, no card: a busy reply makes requestInsertCancel() refuse and NO hangs. */
-                        respond(0x33, '0', '0', '0', NULL, 0);
-                        break;
-                    }
-                }
-                else
-                {
-                    respond(0x33, '0', '0', '0', NULL, 0);
-                    break;
-                }
-            }
-            if (busy_for(g_cardFresh ? INSERT_MS : READ_MS))
+            if (!answer_read(d, n))
                 return;
-            g_cardFresh = false;
-            g_insertRequested = false;
-            size_t first;
-            size_t length = track_span(n >= 3 ? d[2] - '0' : 6, &first);
-            respond(0x33, card_position(), '0', '0', g_tracks + first, length);
             break;
-        }
 
         case 0x53: /* write */
         {
@@ -438,6 +495,7 @@ static void accept_command(const uint8_t *frame, size_t length)
     memcpy(g_commandData, frame + 6, g_commandDataLength);
     g_haveCommand = true;
     g_jobStarted = false;
+    g_readWaiting = false;
 
     static unsigned long commands;
     if (commands++ < 64)
@@ -495,8 +553,7 @@ int namcoCardReaderInit(void)
     g_inputLength = g_outputLength = 0;
     g_haveCommand = false;
     unlock();
-    log_info(plfMisc, "Card reader: attached on /dev/ttyM2 (cards in %s)",
-             card_dir());
+    log_info(plfMisc, "Card reader: attached (cards in %s)", card_dir());
     return 0;
 }
 
@@ -555,6 +612,15 @@ int namcoCardReaderIoctl(int fd, unsigned long request, void *data)
         unlock();
     }
     return 0;
+}
+
+bool namcoCardReaderReadReady(int fd)
+{
+    (void)fd;
+    lock();
+    bool ready = output_arrived() != 0;
+    unlock();
+    return ready;
 }
 
 int namcoCardReaderClose(int fd)

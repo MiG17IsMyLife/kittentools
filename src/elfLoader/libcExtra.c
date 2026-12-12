@@ -1,8 +1,10 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <ctype.h>
+#include <direct.h>
 #include <errno.h>
 #include <io.h>
+#include <libintl.h>
 #include <math.h>
 #include <process.h>
 #include <stdarg.h>
@@ -16,9 +18,13 @@
 #include "libcExtra.h"
 #include "libc.h"
 #include "file.h"
+#include "gcc.h"
+#include "pthread/pthreadEmu.h"
 #include "elfLoader.h"
+#include "guestProcess.h"
 #include "symbol.h"
 #include "../devices/device.h"
+#include "../hooks/file.h"
 #include "../log/log.h"
 
 /* glibc's i386 jmp_buf; no pointer mangling, only we read it. */
@@ -220,19 +226,9 @@ static double kt_ldexp(double x, int e) { return ldexp(x, e); }
 static double kt_log2(double x) { return log2(x); }
 static int kt_isinf(double x) { return isinf(x) ? (x > 0 ? 1 : -1) : 0; }
 static int kt_isnan(double x) { return isnan(x) ? 1 : 0; }
+static int kt_isnanf(float x) { return isnan(x) ? 1 : 0; }
 
 static void kt_bzero(void *p, size_t n) { memset(p, 0, n); }
-
-static char *kt_strerror_r(int errnum, char *buf, size_t len)
-{
-    /* glibc exports the GNU strerror_r. */
-    if (buf && len)
-    {
-        strncpy(buf, strerror(errnum), len - 1);
-        buf[len - 1] = '\0';
-    }
-    return buf;
-}
 
 /* glibc i386: ten strings, then fourteen chars */
 struct linux_lconv
@@ -364,7 +360,10 @@ static long kt_clock(void)
 }
 
 static unsigned int kt_ret_root(void) { return 0; }
-static int kt_getppid(void) { return 1; }
+static int kt_getppid(void)
+{
+    return guest_process_replay_enabled() ? guest_process_parent_pid() : 1;
+}
 static int kt_setsid(void) { return _getpid(); }
 static int kt_getpagesize(void) { return 4096; }
 
@@ -383,6 +382,8 @@ static long kt_sysconf(int name)
             return 100;
         case 4:  /* _SC_OPEN_MAX */
             return 1024;
+        case 28: /* _SC_MQ_PRIO_MAX: glibc returns MQ_PRIO_MAX */
+            return 32768;
         case 30: /* _SC_PAGESIZE */
             return 4096;
         case 69: /* _SC_GETGR_R_SIZE_MAX */
@@ -448,10 +449,11 @@ static int kt_execl(const char *path, const char *arg, ...)
     return -1;
 }
 
-/* A fake child that exits successfully at once. */
 static int kt_waitpid(int pid, int *status, int options)
 {
-    (void)options;
+    if (guest_process_replay_enabled())
+        return guest_process_waitpid(pid, status, options);
+    /* Legacy bridge for games without guest child processes. */
     if (status)
         *status = 0;
     return pid > 0 ? pid : 1000;
@@ -1076,6 +1078,693 @@ static int kt_IO_getc(FILE *stream)
 static void kt_clearerr(FILE *stream) { clearerr(stream); }
 static int kt_vfscanf(FILE *stream, const char *format, va_list args) { return vfscanf(stream, format, args); }
 
+/* The GNU C++ locale facet reads these tables directly from its locale handle. */
+typedef struct
+{
+    const void *categories[13];
+    const uint16_t *ctype;
+    const int32_t *lower;
+    const int32_t *upper;
+    const char *names[13];
+} GuestLocale;
+
+static INIT_ONCE cLocaleInit = INIT_ONCE_STATIC_INIT;
+static GuestLocale cLocale;
+static GuestLocale japaneseLocale;
+
+static BOOL CALLBACK init_c_locale(PINIT_ONCE once, PVOID arg, PVOID *context)
+{
+    cLocale.ctype = *__ctype_b_loc();
+    cLocale.lower = *__ctype_tolower_loc();
+    cLocale.upper = *__ctype_toupper_loc();
+    for (size_t i = 0; i < sizeof(cLocale.names) / sizeof(cLocale.names[0]); ++i)
+        cLocale.names[i] = "C";
+    japaneseLocale = cLocale;
+    for (size_t i = 0; i < sizeof(japaneseLocale.names) / sizeof(japaneseLocale.names[0]); ++i)
+        japaneseLocale.names[i] = "ja_JP.utf8";
+    return TRUE;
+}
+
+static GuestLocale *kt_newlocale(int mask, const char *name, GuestLocale *base)
+{
+    /* glibc also accepts the historical LC_ALL bit on its own. */
+    if ((mask != 0x40 && (mask & ~0x1fbf)) || !name)
+    {
+        log_warn(plfBridges, "Invalid guest locale request: mask 0x%x, name %s",
+                 mask, name ? name : "(null)");
+        errno = EINVAL;
+        return NULL;
+    }
+    InitOnceExecuteOnce(&cLocaleInit, init_c_locale, NULL, NULL);
+    if (!*name || strcmp(name, "C") == 0 || strcmp(name, "POSIX") == 0)
+        return &cLocale;
+    if (_stricmp(name, "ja_JP.utf8") == 0 || _stricmp(name, "ja_JP.UTF-8") == 0)
+        return &japaneseLocale;
+    log_warn(plfBridges, "Unavailable guest locale: %s", name);
+    errno = ENOENT;
+    return NULL;
+}
+
+static GuestLocale *kt_duplocale(GuestLocale *locale)
+{
+    return locale == &japaneseLocale ? &japaneseLocale : kt_newlocale(0, "C", NULL);
+}
+
+static void kt_freelocale(GuestLocale *locale)
+{
+    /* All handles refer to the process-lifetime C locale. */
+}
+
+static GuestLocale *kt_uselocale(GuestLocale *locale)
+{
+    static __thread GuestLocale *threadLocale;
+    GuestLocale *previous = threadLocale ? threadLocale : (GuestLocale *)(intptr_t)-1;
+    if (locale)
+        threadLocale = locale;
+    return previous;
+}
+
+static uint32_t kt_wctype_l(const char *name, GuestLocale *locale)
+{
+    return wctype(name);
+}
+
+static int kt_iswctype_l(uint32_t ch, uint32_t type, GuestLocale *locale)
+{
+    return ch <= UINT16_MAX && iswctype((wint_t)ch, (wctype_t)type);
+}
+
+static uint32_t kt_towlower_l(uint32_t ch, GuestLocale *locale)
+{
+    return ch < UINT16_MAX ? towlower((wint_t)ch) : ch;
+}
+
+static uint32_t kt_towupper_l(uint32_t ch, GuestLocale *locale)
+{
+    return ch < UINT16_MAX ? towupper((wint_t)ch) : ch;
+}
+
+/*
+ * glibc collates the C locale byte by byte. ja_JP.utf8 uses glibc's collation
+ * tables, which are not reproduced here, so such a call stops the game.
+ */
+static void require_c_collation(const char *function, const GuestLocale *locale)
+{
+    if (locale == &cLocale)
+        return;
+    log_fatal(plfBridges, "%s: collation in locale %s is not supported", function,
+              locale == &japaneseLocale ? japaneseLocale.names[0] : "(unknown)");
+    fflush(stdout);
+    ExitProcess(1);
+}
+
+static size_t kt_strxfrm_l(char *dest, const char *src, size_t n, GuestLocale *locale)
+{
+    require_c_collation("__strxfrm_l", locale);
+    /* glibc without collation rules: stpncpy of min(length + 1, n) bytes, so
+     * dest is unterminated when it is too small, and the length is returned. */
+    size_t length = strlen(src);
+    if (n != 0)
+        strncpy(dest, src, length + 1 < n ? length + 1 : n);
+    return length;
+}
+
+static int kt_strcoll_l(const char *left, const char *right, GuestLocale *locale)
+{
+    require_c_collation("__strcoll_l", locale);
+    return strcmp(left, right);
+}
+
+/*
+ * strftime and wcsftime with a locale handle (the GNU C++ time_put facet calls them). The numeric
+ * conversions are the same in every locale, and the names of the C locale are the ones the Windows C
+ * runtime writes here. The Japanese names of glibc's ja_JP.utf8 are not reproduced, so a call that
+ * needs them stops the game. The guest's struct tm starts with the same nine fields as the Windows one.
+ */
+static void require_c_time_names(const char *function, const char *format, const GuestLocale *locale)
+{
+    if (locale == &cLocale)
+        return;
+    for (const char *c = format; *c; ++c)
+    {
+        if (*c != '%')
+            continue;
+        ++c;
+        if (*c == '\0')
+            return;
+        if (strchr("aAbBhcpPrxXEO", *c))
+        {
+            log_fatal(plfBridges, "%s: %%%c in locale %s is not supported (format \"%s\")", function, *c,
+                      locale == &japaneseLocale ? japaneseLocale.names[0] : "(unknown)", format);
+            fflush(stdout);
+            ExitProcess(1);
+        }
+    }
+}
+
+static size_t kt_strftime_l(char *text, size_t size, const char *format, const struct tm *fields, GuestLocale *locale)
+{
+    require_c_time_names("__strftime_l", format, locale);
+    return strftime(text, size, format, fields);
+}
+
+static size_t kt_wcsftime_l(uint32_t *text, size_t size, const uint32_t *format, const struct tm *fields,
+                            GuestLocale *locale)
+{
+    /* As much of the format as wcsftime (libc.c) reads. */
+    char narrow[256];
+    size_t length = 0;
+    while (format[length] && length < sizeof(narrow) - 1)
+    {
+        narrow[length] = (char)format[length];
+        ++length;
+    }
+    narrow[length] = '\0';
+    require_c_time_names("__wcsftime_l", narrow, locale);
+    return hook_wcsftime(text, size, format, fields);
+}
+
+static int kt_wcscoll_l(const uint32_t *left, const uint32_t *right, GuestLocale *locale)
+{
+    require_c_collation("__wcscoll_l", locale);
+    return hook_wcscoll(left, right);
+}
+
+static size_t kt_wcsxfrm_l(uint32_t *dest, const uint32_t *src, size_t n, GuestLocale *locale)
+{
+    require_c_collation("__wcsxfrm_l", locale);
+    return hook_wcsxfrm(dest, src, n);
+}
+
+/*
+ * Multibyte and wide strings. The guest's wchar_t has 32 bits. A multibyte string is read a byte a
+ * character, as mbrtowc and wcrtomb do in libc.c: that is the C locale. UTF-8 is not decoded.
+ */
+static size_t kt_mbsnrtowcs(uint32_t *dest, const char **source, size_t bytes, size_t count, void *state)
+{
+    const unsigned char *in = (const unsigned char *)*source;
+    size_t written = 0;
+    while (bytes != 0 && !(dest && written == count))
+    {
+        if (dest)
+            dest[written] = *in;
+        if (*in == 0)
+        {
+            if (dest)
+                *source = NULL;
+            return written;
+        }
+        ++written;
+        ++in;
+        --bytes;
+    }
+    if (dest)
+        *source = (const char *)in;
+    return written;
+}
+
+static size_t kt_mbsrtowcs(uint32_t *dest, const char **source, size_t count, void *state)
+{
+    return kt_mbsnrtowcs(dest, source, SIZE_MAX, count, state);
+}
+
+static size_t kt_mbstowcs(uint32_t *dest, const char *source, size_t count)
+{
+    return kt_mbsnrtowcs(dest, &source, SIZE_MAX, count, NULL);
+}
+
+static size_t kt_wcsnrtombs(char *dest, const uint32_t **source, size_t wide, size_t count, void *state)
+{
+    const uint32_t *in = *source;
+    size_t written = 0;
+    while (wide != 0 && !(dest && written == count))
+    {
+        if (*in > 255)
+        {
+            if (dest)
+                *source = in;
+            errno = EILSEQ;
+            return (size_t)-1;
+        }
+        if (dest)
+            dest[written] = (char)*in;
+        if (*in == 0)
+        {
+            if (dest)
+                *source = NULL;
+            return written;
+        }
+        ++written;
+        ++in;
+        --wide;
+    }
+    if (dest)
+        *source = in;
+    return written;
+}
+
+static size_t kt_wcstombs(char *dest, const uint32_t *source, size_t count)
+{
+    return kt_wcsnrtombs(dest, &source, SIZE_MAX, count, NULL);
+}
+
+/*
+ * nl_langinfo, for the C locale. An item is its category << 16 with its place in glibc's langinfo.h.
+ * The GNU C++ library asks for these when a program names a locale (it has the C locale's values
+ * built in). The places were checked against the items libstdc++.so.6 of System ES1 asks for, and
+ * the values against a current glibc.
+ */
+enum
+{
+    LANGINFO_CODESET = 14,
+    LANGINFO_NUMERIC = 0x10000,
+    LANGINFO_TIME = 0x20000,
+    LANGINFO_MONETARY = 0x40000,
+    LANGINFO_MESSAGES = 0x50000,
+    LANGINFO_TIME_FIRST_WIDE = 0x34,
+};
+
+static const char *const cTimeNames[] = {
+    "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat",
+    "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday",
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    "January", "February", "March", "April", "May", "June", "July", "August", "September", "October",
+    "November", "December",
+    "AM", "PM", "%a %b %e %H:%M:%S %Y", "%m/%d/%y", "%H:%M:%S", "%I:%M:%S %p",
+    "", "", "", "", "", "", /* era, era year, era date, alternative digits, era date and time, era time */
+};
+
+/* The wide form of a C locale time name. The wide items follow the narrow ones in the same order,
+ * except that they leave the era itself out. */
+static const uint32_t *wide_time_name(unsigned wideIndex)
+{
+    static uint32_t wide[sizeof(cTimeNames) / sizeof(cTimeNames[0])][24];
+    unsigned narrow = wideIndex < 44 ? wideIndex : wideIndex + 1;
+    if (narrow >= sizeof(cTimeNames) / sizeof(cTimeNames[0]))
+        return NULL;
+    const char *name = cTimeNames[narrow];
+    for (size_t i = 0; i <= strlen(name); ++i)
+        wide[narrow][i] = (unsigned char)name[i];
+    return wide[narrow];
+}
+
+static const char *c_langinfo(int item)
+{
+    /* glibc's C locale gives "\377" (not available) for the monetary numbers. */
+    static const char notAvailable[] = "\377";
+    unsigned index = (unsigned)item & 0xffff;
+    switch (item & ~0xffff)
+    {
+        case 0:
+            return item == LANGINFO_CODESET ? "ANSI_X3.4-1968" : NULL;
+        case LANGINFO_NUMERIC:
+            if (index == 0)
+                return "."; /* decimal point */
+            if (index == 1 || index == 2)
+                return ""; /* thousands separator, grouping */
+            /* The wide decimal point and thousands separator come as the character in the pointer. */
+            if (index == 3)
+                return (const char *)(uintptr_t)'.';
+            return index == 4 ? (const char *)(uintptr_t)0 : NULL;
+        case LANGINFO_TIME:
+            if (index < sizeof(cTimeNames) / sizeof(cTimeNames[0]))
+                return cTimeNames[index];
+            return index >= LANGINFO_TIME_FIRST_WIDE ? (const char *)wide_time_name(index - LANGINFO_TIME_FIRST_WIDE)
+                                                     : NULL;
+        case LANGINFO_MONETARY:
+            if (index <= 6)
+                return ""; /* currency symbols, decimal point, separator, grouping, signs */
+            if (index <= 0x15 && index != 0xf)
+                return notAvailable; /* digits and the places of sign and symbol */
+            /* The wide monetary decimal point and separator of the C locale are 0. */
+            return index == 0x2b || index == 0x2c ? (const char *)(uintptr_t)0 : NULL;
+        case LANGINFO_MESSAGES:
+            if (index == 0)
+                return "^[yY]";
+            if (index == 1)
+                return "^[nN]";
+            return index == 2 || index == 3 ? "" : NULL;
+        default:
+            return NULL;
+    }
+}
+
+/* A locale made here has the C locale's tables under any name, so every locale answers alike. An
+ * item that is not in the table stops the game, with its number. */
+static const char *kt_nl_langinfo_l(int item, GuestLocale *locale)
+{
+    const char *value = c_langinfo(item);
+    /* A wide character item is the character itself: 0 is a value, not "missing". */
+    bool wideCharacter = item == LANGINFO_NUMERIC + 3 || item == LANGINFO_NUMERIC + 4 ||
+                         item == LANGINFO_MONETARY + 0x2b || item == LANGINFO_MONETARY + 0x2c;
+    if (!value && !wideCharacter)
+    {
+        log_fatal(plfBridges, "nl_langinfo: item 0x%x is not supported", item);
+        fflush(stdout);
+        ExitProcess(1);
+    }
+    return value;
+}
+
+static const char *kt_nl_langinfo(int item)
+{
+    return kt_nl_langinfo_l(item, &cLocale);
+}
+
+/*
+ * The checked printf family of glibc (programs built with _FORTIFY_SOURCE call these). "size" is
+ * what the compiler knows of the buffer, or -1. glibc stops the program when the text does not fit.
+ */
+static void stop_for_overflow(const char *function)
+{
+    log_fatal(plfBridges, "%s: buffer overflow detected", function);
+    fflush(stdout);
+    ExitProcess(1);
+}
+
+static int kt_printf_chk(int flag, const char *format, ...)
+{
+    /* As printf (libc.c): the text goes to the log. */
+    char message[1024];
+    va_list args;
+    va_start(args, format);
+    int result = vsnprintf(message, sizeof(message), format, args);
+    va_end(args);
+    log_game(plfPrintf, "%s", message);
+    return result;
+}
+
+static int kt_fprintf_chk(void *stream, int flag, const char *format, ...)
+{
+    va_list args;
+    va_start(args, format);
+    int result = hook_vfprintf(stream, format, args);
+    va_end(args);
+    return result;
+}
+
+static int kt_sprintf_chk(char *text, int flag, size_t size, const char *format, ...)
+{
+    va_list args;
+    va_start(args, format);
+    int result = size == SIZE_MAX ? vsprintf(text, format, args) : vsnprintf(text, size, format, args);
+    va_end(args);
+    if (size != SIZE_MAX && result >= 0 && (size_t)result >= size)
+        stop_for_overflow("__sprintf_chk");
+    return result;
+}
+
+static int kt_snprintf_chk(char *text, size_t count, int flag, size_t size, const char *format, ...)
+{
+    if (size < count)
+        stop_for_overflow("__snprintf_chk");
+    va_list args;
+    va_start(args, format);
+    int result = vsnprintf(text, count, format, args);
+    va_end(args);
+    return result;
+}
+
+static void kt_stack_chk_fail(void)
+{
+    log_fatal(plfBridges, "__stack_chk_fail: stack smashing detected");
+    fflush(stdout);
+    ExitProcess(1);
+}
+
+/* ---- Smaller libc functions the System ES1 libraries import. ---- */
+
+static void *kt_rawmemchr(const void *text, int value)
+{
+    const unsigned char *at = text;
+    while (*at != (unsigned char)value)
+        ++at;
+    return (void *)at;
+}
+
+/* The guest's time_t has 32 bits. */
+static double kt_difftime(int32_t later, int32_t earlier)
+{
+    return (double)later - (double)earlier;
+}
+
+static void kt_closelog(void)
+{
+}
+
+/* POSIX basename: it may change the text it is given. */
+static char *kt_xpg_basename(char *path)
+{
+    if (!path || !*path)
+        return ".";
+    char *end = path + strlen(path);
+    while (end > path + 1 && end[-1] == '/')
+        *--end = '\0';
+    char *slash = strrchr(path, '/');
+    return slash && slash[1] ? slash + 1 : path;
+}
+
+static struct linux_passwd *kt_getpwuid(uint32_t uid)
+{
+    static struct linux_passwd entry;
+    static char text[32];
+    struct linux_passwd *result = NULL;
+    kt_getpwuid_r(uid, &entry, text, sizeof(text), &result);
+    return result;
+}
+
+struct linux_timeval
+{
+    int32_t tv_sec;
+    int32_t tv_usec;
+};
+
+/* The file times in whole seconds, as utime. */
+static int kt_utimes(const char *path, const struct linux_timeval times[2])
+{
+    if (!times)
+        return hook_utime(path, NULL);
+    int32_t seconds[2] = {times[0].tv_sec, times[1].tv_sec}; /* access, modification */
+    return hook_utime(path, (const struct linux_utimbuf *)seconds);
+}
+
+static struct linux_timeval timeval_of(FILETIME time)
+{
+    /* A FILETIME of processor time counts 100 ns. */
+    uint64_t ticks = ((uint64_t)time.dwHighDateTime << 32) | time.dwLowDateTime;
+    struct linux_timeval result = {(int32_t)(ticks / 10000000), (int32_t)(ticks / 10 % 1000000)};
+    return result;
+}
+
+struct linux_rusage
+{
+    struct linux_timeval ru_utime;
+    struct linux_timeval ru_stime;
+    int32_t others[14]; /* memory, page faults, block I/O, messages, signals, context switches */
+};
+
+/* The processor time of this process (who = 0) or thread (1). Children (-1) and the other numbers
+ * are not counted: they stay 0. */
+static int kt_getrusage(int who, struct linux_rusage *usage)
+{
+    if (!usage || who < -1 || who > 1)
+    {
+        errno = EINVAL;
+        return -1;
+    }
+    memset(usage, 0, sizeof(*usage));
+    FILETIME created, exited, kernel, user;
+    BOOL known = who == 0 ? GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user)
+               : who == 1 ? GetThreadTimes(GetCurrentThread(), &created, &exited, &kernel, &user)
+               : FALSE;
+    if (known)
+    {
+        usage->ru_utime = timeval_of(user);
+        usage->ru_stime = timeval_of(kernel);
+    }
+    return 0;
+}
+
+struct linux_tms
+{
+    int32_t tms_utime;
+    int32_t tms_stime;
+    int32_t tms_cutime;
+    int32_t tms_cstime;
+};
+
+/* In clock ticks: sysconf(_SC_CLK_TCK) is 100 on Linux. Returns the ticks since Windows started. */
+static int32_t kt_times(struct linux_tms *times)
+{
+    enum { FILETIME_PER_TICK = 100000 };
+    if (times)
+    {
+        memset(times, 0, sizeof(*times));
+        FILETIME created, exited, kernel, user;
+        if (GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user))
+        {
+            times->tms_utime = (int32_t)((((uint64_t)user.dwHighDateTime << 32) | user.dwLowDateTime) / FILETIME_PER_TICK);
+            times->tms_stime = (int32_t)((((uint64_t)kernel.dwHighDateTime << 32) | kernel.dwLowDateTime) / FILETIME_PER_TICK);
+        }
+    }
+    return (int32_t)(GetTickCount() / 10);
+}
+
+/* The name of this PC. */
+static int kt_gethostname(char *name, size_t size)
+{
+    DWORD length = (DWORD)size;
+    if (name && GetComputerNameA(name, &length))
+        return 0;
+    errno = ENAMETOOLONG;
+    return -1;
+}
+
+/* Threads here are ordinary Windows threads: SCHED_OTHER (0). */
+static int kt_sched_getscheduler(int pid)
+{
+    return 0;
+}
+
+struct linux_rlimit
+{
+    uint32_t rlim_cur;
+    uint32_t rlim_max;
+};
+
+/* Guess (推測): what the cabinet's Linux reports is not known. These are the usual defaults of a
+ * 32-bit Linux: 1024 open files, an 8 MiB stack, and no limit on the rest. */
+static int kt_getrlimit(int resource, struct linux_rlimit *limit)
+{
+    enum { LINUX_RLIMIT_STACK = 3, LINUX_RLIMIT_NOFILE = 7, LINUX_RLIMIT_COUNT = 16 };
+    const uint32_t noLimit = UINT32_MAX;
+    if (!limit || resource < 0 || resource >= LINUX_RLIMIT_COUNT)
+    {
+        errno = EINVAL;
+        return -1;
+    }
+    limit->rlim_cur = resource == LINUX_RLIMIT_STACK ? 8u * 1024 * 1024 : resource == LINUX_RLIMIT_NOFILE ? 1024 : noLimit;
+    limit->rlim_max = resource == LINUX_RLIMIT_NOFILE ? 1024 : noLimit;
+    return 0;
+}
+
+static void stop_for_unsupported(const char *what)
+{
+    log_fatal(plfBridges, "%s is not supported", what);
+    fflush(stdout);
+    ExitProcess(1);
+}
+
+/* No signals are delivered here, so an alarm cannot ring. Cancelling one (0) has nothing to cancel. */
+static unsigned kt_alarm(unsigned seconds)
+{
+    if (seconds != 0)
+        stop_for_unsupported("alarm() with a time (SIGALRM)");
+    return 0;
+}
+
+/* glibc's cleanup handlers call this while a cancelled thread unwinds. Threads are not unwound here. */
+static void kt_pthread_unwind_next(void *buffer)
+{
+    stop_for_unsupported("__pthread_unwind_next (unwinding a cancelled thread)");
+}
+
+static int kt_rmdir(const char *path)
+{
+    char mapped[KITTEN_PATH_MAX];
+    return _rmdir(mapGuestTmpPath(path, mapped));
+}
+
+/* Makes and opens a file whose name ends in six characters chosen here, in place of "XXXXXX". */
+static int kt_mkstemp(char *nameTemplate)
+{
+    enum { LINUX_O_RDWR = 02, LINUX_O_CREAT = 0100, LINUX_O_EXCL = 0200, ATTEMPTS = 100 };
+    static const char letters[] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    size_t length = nameTemplate ? strlen(nameTemplate) : 0;
+    if (length < 6 || strcmp(nameTemplate + length - 6, "XXXXXX") != 0)
+    {
+        errno = EINVAL;
+        return -1;
+    }
+    for (int attempt = 0; attempt < ATTEMPTS; ++attempt)
+    {
+        for (size_t i = length - 6; i < length; ++i)
+            nameTemplate[i] = letters[rand() % (sizeof(letters) - 1)];
+        int fd = hook_open(nameTemplate, LINUX_O_RDWR | LINUX_O_CREAT | LINUX_O_EXCL, 0600);
+        if (fd >= 0 || errno != EEXIST)
+            return fd;
+    }
+    errno = EEXIST;
+    return -1;
+}
+
+/* Makes sure the file reaches offset + length. Returns an error number, not -1. */
+static int kt_posix_fallocate64(int fd, int64_t offset, int64_t length)
+{
+    if (offset < 0 || length <= 0)
+        return EINVAL;
+    int64_t size = _filelengthi64(fd);
+    if (size < 0)
+        return EBADF;
+    return offset + length > size ? _chsize_s(fd, offset + length) : 0;
+}
+
+/* A file that Windows deletes when it is closed. */
+static FILE *kt_tmpfile(void)
+{
+    char folder[MAX_PATH], name[MAX_PATH];
+    if (!GetTempPathA(sizeof(folder), folder) || !GetTempFileNameA(folder, "kit", 0, name))
+        return NULL;
+    return fopen(name, "w+bD");
+}
+
+/* Reopens a stream on another file. Only the /tmp mapping of the file hooks is applied to the path. */
+static FILE *kt_freopen(const char *path, const char *mode, FILE *stream)
+{
+    char mapped[KITTEN_PATH_MAX];
+    return freopen(path ? mapGuestTmpPath(path, mapped) : NULL, mode, stream);
+}
+
+static long kt_syscall(long number, ...)
+{
+    if (number == 224) /* i386 __NR_gettid */
+        return pthreadEmu_pthreadSelf();
+    log_debug(plfBridges, "Unsupported i386 syscall %ld", number);
+    errno = 38; /* Linux ENOSYS */
+    return -1;
+}
+
+static int kt_mlockall(int flags)
+{
+    if (!flags || (flags & ~3))
+    {
+        errno = EINVAL;
+        return -1;
+    }
+    errno = EPERM;
+    return -1;
+}
+
+static int kt_munlockall(void)
+{
+    return 0; /* The Windows bridge has no process-wide memory locks. */
+}
+
+static float kt_strtof_l(const char *text, char **end, GuestLocale *locale)
+{
+    return strtof(text, end);
+}
+
+static double kt_strtod_l(const char *text, char **end, GuestLocale *locale)
+{
+    return strtod(text, end);
+}
+
+static long double kt_strtold_l(const char *text, char **end, GuestLocale *locale)
+{
+    return strtold(text, end);
+}
+
 void libcExtraBridge_initBridges(void)
 {
     symbol_register("_setjmp", kt_setjmp, NULL);
@@ -1084,6 +1773,7 @@ void libcExtraBridge_initBridges(void)
     symbol_register("longjmp", kt_longjmp, NULL);
     symbol_register("_longjmp", kt_longjmp, NULL);
     symbol_register("siglongjmp", kt_longjmp, NULL);
+    symbol_register("__longjmp_chk", kt_longjmp, NULL);
 
     symbol_register("isalnum", kt_isalnum, NULL);
     symbol_register("isalpha", kt_isalpha, NULL);
@@ -1124,14 +1814,73 @@ void libcExtraBridge_initBridges(void)
     symbol_register("__strtof_internal", kt_strtof_internal, NULL);
     symbol_register("__strtold_internal", kt_strtold_internal, NULL);
     symbol_register("fabsf", kt_fabsf, NULL);
+    symbol_register("floorf", floorf, NULL);
+    symbol_register("strtof", strtof, NULL);
+    symbol_register("strtol", strtol, NULL);
+    symbol_register("strtoul", strtoul, NULL);
+    symbol_register("strtoll", strtoll, NULL);
+    symbol_register("strtoull", strtoull, NULL);
+    symbol_register("__strtof_l", kt_strtof_l, NULL);
+    symbol_register("__strtod_l", kt_strtod_l, NULL);
+    symbol_register("strtold_l", kt_strtold_l, NULL);
+    symbol_register("strnlen", strnlen, NULL);
+    symbol_register("__strtok_r", strtok_r, NULL);
     symbol_register("ldexp", kt_ldexp, NULL);
     symbol_register("log2", kt_log2, NULL);
     symbol_register("isinf", kt_isinf, NULL);
     symbol_register("isnan", kt_isnan, NULL);
+    symbol_register("__isnan", kt_isnan, NULL);
+    symbol_register("__isnanf", kt_isnanf, NULL);
     symbol_register("qsort", qsort, NULL);
     symbol_register("bzero", kt_bzero, NULL);
-    symbol_register("strerror_r", kt_strerror_r, NULL);
     symbol_register("localeconv", kt_localeconv, NULL);
+    symbol_register("__newlocale", kt_newlocale, NULL);
+    symbol_register("__duplocale", kt_duplocale, NULL);
+    symbol_register("__freelocale", kt_freelocale, NULL);
+    symbol_register("__uselocale", kt_uselocale, NULL);
+    symbol_register("__wctype_l", kt_wctype_l, NULL);
+    symbol_register("__iswctype_l", kt_iswctype_l, NULL);
+    symbol_register("__towlower_l", kt_towlower_l, NULL);
+    symbol_register("__towupper_l", kt_towupper_l, NULL);
+    symbol_register("__strxfrm_l", kt_strxfrm_l, NULL);
+    symbol_register("__strcoll_l", kt_strcoll_l, NULL);
+    symbol_register("__strftime_l", kt_strftime_l, NULL);
+    symbol_register("__wcsftime_l", kt_wcsftime_l, NULL);
+    symbol_register("__wcscoll_l", kt_wcscoll_l, NULL);
+    symbol_register("__wcsxfrm_l", kt_wcsxfrm_l, NULL);
+    symbol_register("mbsrtowcs", kt_mbsrtowcs, NULL);
+    symbol_register("mbsnrtowcs", kt_mbsnrtowcs, NULL);
+    symbol_register("mbstowcs", kt_mbstowcs, NULL);
+    symbol_register("wcsnrtombs", kt_wcsnrtombs, NULL);
+    symbol_register("wcstombs", kt_wcstombs, NULL);
+    symbol_register("nl_langinfo", kt_nl_langinfo, NULL);
+    symbol_register("__nl_langinfo_l", kt_nl_langinfo_l, NULL);
+    symbol_register("__printf_chk", kt_printf_chk, NULL);
+    symbol_register("__fprintf_chk", kt_fprintf_chk, NULL);
+    symbol_register("__sprintf_chk", kt_sprintf_chk, NULL);
+    symbol_register("__snprintf_chk", kt_snprintf_chk, NULL);
+    symbol_register("__stack_chk_fail", kt_stack_chk_fail, NULL);
+    symbol_register("__rawmemchr", kt_rawmemchr, NULL);
+    symbol_register("difftime", kt_difftime, NULL);
+    symbol_register("closelog", kt_closelog, NULL);
+    symbol_register("__xpg_basename", kt_xpg_basename, NULL);
+    symbol_register("getpwuid", kt_getpwuid, NULL);
+    symbol_register("utimes", kt_utimes, NULL);
+    symbol_register("getrusage", kt_getrusage, NULL);
+    symbol_register("times", kt_times, NULL);
+    symbol_register("gethostname", kt_gethostname, NULL);
+    symbol_register("sched_getscheduler", kt_sched_getscheduler, NULL);
+    symbol_register("getrlimit", kt_getrlimit, NULL);
+    symbol_register("alarm", kt_alarm, NULL);
+    symbol_register("__pthread_unwind_next", kt_pthread_unwind_next, NULL);
+    symbol_register("rmdir", kt_rmdir, NULL);
+    symbol_register("mkstemp", kt_mkstemp, NULL);
+    symbol_register("posix_fallocate64", kt_posix_fallocate64, NULL);
+    symbol_register("tmpfile", kt_tmpfile, NULL);
+    symbol_register("freopen", kt_freopen, NULL);
+    symbol_register("gettext", gettext, NULL);
+    symbol_register("textdomain", textdomain, NULL);
+    symbol_register("bindtextdomain", bindtextdomain, NULL);
     symbol_register("gnu_get_libc_version", kt_gnu_get_libc_version, NULL);
 
     symbol_register("gmtime", kt_gmtime, NULL);
@@ -1144,10 +1893,14 @@ void libcExtraBridge_initBridges(void)
 
     symbol_register("getuid", kt_ret_root, NULL);
     symbol_register("geteuid", kt_ret_root, NULL);
+    symbol_register("syscall", kt_syscall, NULL);
     symbol_register("getgid", kt_ret_root, NULL);
+    symbol_register("getegid", kt_ret_root, NULL);
     symbol_register("getppid", kt_getppid, NULL);
     symbol_register("setsid", kt_setsid, NULL);
     symbol_register("setpgid", hook_ret_zero, NULL);
+    /* Keep the host thread's scheduling priority. */
+    symbol_register("nice", hook_ret_zero, NULL);
     symbol_register("getpagesize", kt_getpagesize, NULL);
     symbol_register("get_nprocs", kt_get_nprocs, NULL);
     symbol_register("sysconf", kt_sysconf, NULL);
@@ -1163,6 +1916,7 @@ void libcExtraBridge_initBridges(void)
     symbol_register("sigaddset", kt_sigaddset, NULL);
     symbol_register("sigaction", kt_sigaction, NULL);
     symbol_register("signal", kt_signal, NULL);
+    symbol_register("__sysv_signal", kt_signal, NULL);
     symbol_register("sigprocmask", kt_sigprocmask, NULL);
     symbol_register("pthread_sigmask", kt_sigprocmask, NULL);
     symbol_register("sigwait", kt_sigwait, NULL);
@@ -1179,6 +1933,8 @@ void libcExtraBridge_initBridges(void)
     symbol_register("msync", kt_ret_zero_mem, NULL);
     symbol_register("mlock", kt_ret_zero_mem, NULL);
     symbol_register("munlock", kt_ret_zero_mem, NULL);
+    symbol_register("mlockall", kt_mlockall, NULL);
+    symbol_register("munlockall", kt_munlockall, NULL);
     symbol_register("sbrk", kt_sbrk, NULL);
 
     symbol_register("ftok", kt_ftok, NULL);
@@ -1187,6 +1943,7 @@ void libcExtraBridge_initBridges(void)
     symbol_register("semctl", kt_semctl, NULL);
 
     symbol_register("_IO_getc", kt_IO_getc, NULL);
+    symbol_register("_IO_putc", fputc, NULL);
     symbol_register("clearerr", kt_clearerr, NULL);
     symbol_register("vfscanf", kt_vfscanf, NULL);
     symbol_register("_IO_2_1_stdout_", (void *)stdout, NULL);

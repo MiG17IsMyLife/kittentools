@@ -46,7 +46,7 @@ bool KittenInit(uint32_t crc)
         if (module->detect(crc))
         {
             if (module->config)
-                config_read_table(module->config);
+                config_read_table(module->config, module->legacyConfigPath);
             ConfigSelection own = {
                 .table = module->config,
                 .groups = module->configGroups ? module->configGroups(crc) : 0,
@@ -55,7 +55,8 @@ bool KittenInit(uint32_t crc)
 
             gpuCompat_setFeatures(module->gpuCompat);
 
-            module->init();
+            if (module->init)
+                module->init();
 
             detectGPUType();
 
@@ -65,7 +66,8 @@ bool KittenInit(uint32_t crc)
                 exit(1);
             }
 
-            module->prepatch(crc);
+            if (module->prepatch)
+                module->prepatch(crc);
 
             if (MH_EnableHook(MH_ALL_HOOKS) != MH_OK)
             {

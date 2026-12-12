@@ -1,5 +1,7 @@
 #pragma once
 
+void linux_mqueue_init(void);
+
 #include <stdint.h>
 #include <stddef.h>
 #include <windows.h>

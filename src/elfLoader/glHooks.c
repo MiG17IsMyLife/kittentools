@@ -5,6 +5,8 @@
 #include "glHooks.h"
 #include "collections.h"
 #include "../config/config.h"
+#include "../graphics/frameStall.h"
+#include "../graphics/glTrace.h"
 #include "../graphics/gpuCompat.h"
 #include "../graphics/internalRes.h"
 #include "../log/log.h"
@@ -96,10 +98,8 @@ static void cacheArbEnvParameters(GLenum target, GLuint index, GLsizei count,
     ReleaseSRWLockExclusive(&s_arbParameterCacheLock);
 }
 
-void __attribute__((cdecl)) wrap_glProgramStringARB(GLenum target, GLenum format, GLsizei len, const GLvoid *string)
+static void upload_program(GLenum target, GLenum format, GLsizei len, const GLvoid *string)
 {
-    if (!glad_glProgramStringARB)
-        return;
 
     if (string != NULL && len >= 10)
     {
@@ -125,6 +125,15 @@ void __attribute__((cdecl)) wrap_glProgramStringARB(GLenum target, GLenum format
     }
 
     glad_glProgramStringARB(target, format, len, string);
+}
+
+void __attribute__((cdecl)) wrap_glProgramStringARB(GLenum target, GLenum format, GLsizei len, const GLvoid *string)
+{
+    if (!glad_glProgramStringARB)
+        return;
+    uint64_t started = frameStall_begin();
+    upload_program(target, format, len, string);
+    frameStall_end(STALL_SHADER, started, 0, NULL);
 }
 
 void __attribute__((cdecl)) wrap_glProgramEnvParameter4fvARB(GLenum target, GLuint index,
@@ -589,14 +598,36 @@ void __attribute__((cdecl)) wrap_glGenFramebuffersEXT(GLsizei n, GLuint *framebu
 {
     if (glad_glGenFramebuffersEXT)
         glad_glGenFramebuffersEXT(n, framebuffers);
+    if (n > 0 && framebuffers)
+        glTrace_record(GLT_GEN_FRAMEBUFFER, framebuffers[0], (uint32_t)n, 0, 0);
     irOnGenFramebuffers(n, framebuffers);
 }
 
 static GLuint g_defaultFramebuffer;
+static LONG sharedFramebufferUpdates;
+
+void GLHooks_EnableSharedFramebufferUpdates(void)
+{
+    InterlockedExchange(&sharedFramebufferUpdates, 1);
+}
+
+static void complete_shared_framebuffer_update(void)
+{
+    /* Another GLX thread may use this FBO as soon as the attachment call returns. */
+    if (InterlockedCompareExchange(&sharedFramebufferUpdates, 0, 0))
+        glad_glFinish();
+}
 
 void GLHooks_SetDefaultFramebuffer(GLuint fbo)
 {
     g_defaultFramebuffer = fbo;
+}
+
+static void trace_framebuffer_bind(GLenum target, GLuint framebuffer)
+{
+    glTrace_record(GLT_BIND_FRAMEBUFFER, target, framebuffer, 0, 0);
+    if (target != GL_READ_FRAMEBUFFER)
+        glTrace_noteDrawFramebuffer(framebuffer);
 }
 
 void __attribute__((cdecl)) wrap_glBindFramebufferEXT(GLenum target, GLuint framebuffer)
@@ -606,9 +637,9 @@ void __attribute__((cdecl)) wrap_glBindFramebufferEXT(GLenum target, GLuint fram
 
     if (framebuffer == 0)
         framebuffer = g_defaultFramebuffer;
-    if (glad_glBindFramebuffer)
-        glad_glBindFramebuffer(target, framebuffer);
-    else if (glad_glBindFramebufferEXT)
+    trace_framebuffer_bind(target, framebuffer);
+    /* Unlike the core call, the first EXT bind can create a shareable framebuffer. */
+    if (glad_glBindFramebufferEXT)
         glad_glBindFramebufferEXT(target, framebuffer);
 }
 
@@ -616,6 +647,7 @@ void __attribute__((cdecl)) wrap_glBindFramebuffer(GLenum target, GLuint framebu
 {
     if (framebuffer == 0)
         framebuffer = g_defaultFramebuffer;
+    trace_framebuffer_bind(target, framebuffer);
     if (glad_glBindFramebuffer)
         glad_glBindFramebuffer(target, framebuffer);
 }
@@ -741,8 +773,11 @@ void __attribute__((cdecl)) wrap_glFramebufferTexture2DEXT(GLenum target, GLenum
     if (msOnFramebufferTexture2D(target, attachment, textarget, texture, level))
         return;
 
-    if (glad_glFramebufferTexture2DEXT)
+    if (glad_glFramebufferTexture2DEXT) {
+        glTrace_record(GLT_ATTACH_TEXTURE, glTrace_drawFramebuffer(), attachment, texture, (uint32_t)level);
         glad_glFramebufferTexture2DEXT(target, attachment, textarget, texture, level);
+        complete_shared_framebuffer_update();
+    }
 }
 
 void __attribute__((cdecl)) wrap_glDeleteFramebuffersEXT(GLsizei n, const GLuint *framebuffers)
@@ -750,7 +785,10 @@ void __attribute__((cdecl)) wrap_glDeleteFramebuffersEXT(GLsizei n, const GLuint
     if (framebuffers)
     {
         for (GLsizei i = 0; i < n; i++)
+        {
+            glTrace_record(GLT_DELETE_FRAMEBUFFER, framebuffers[i], 0, 0, 0);
             msInvalidateFBO(framebuffers[i]);
+        }
         irOnDeleteFramebuffers(n, framebuffers);
     }
     if (glad_glDeleteFramebuffersEXT)
@@ -779,7 +817,11 @@ void __attribute__((cdecl)) wrap_glBindRenderbufferEXT(GLenum target, GLuint ren
 void __attribute__((cdecl)) wrap_glDeleteRenderbuffersEXT(GLsizei n, const GLuint *renderbuffers)
 {
     if (renderbuffers)
+    {
+        for (GLsizei i = 0; i < n; i++)
+            glTrace_record(GLT_DELETE_RENDERBUFFER, renderbuffers[i], 0, 0, 0);
         irOnDeleteRenderbuffers(n, renderbuffers);
+    }
     if (glad_glDeleteRenderbuffersEXT)
         glad_glDeleteRenderbuffersEXT(n, renderbuffers);
 }
@@ -788,6 +830,7 @@ void __attribute__((cdecl)) wrap_glRenderbufferStorageEXT(GLenum target, GLenum 
 {
     GLsizei sw = width, sh = height;
     irOnRenderbufferStorage(target, internalformat, width, height, &sw, &sh);
+    glTrace_record(GLT_RENDERBUFFER_STORAGE, internalformat, (uint32_t)sw, (uint32_t)sh, 0);
     if (glad_glRenderbufferStorageEXT)
         glad_glRenderbufferStorageEXT(target, internalformat, sw, sh);
 }
@@ -796,8 +839,11 @@ void __attribute__((cdecl)) wrap_glFramebufferRenderbufferEXT(GLenum target, GLe
                                                                          GLuint renderbuffer)
 {
     irOnFramebufferRenderbuffer(target, attachment, renderbuffertarget, renderbuffer);
-    if (glad_glFramebufferRenderbufferEXT)
+    if (glad_glFramebufferRenderbufferEXT) {
+        glTrace_record(GLT_ATTACH_RENDERBUFFER, glTrace_drawFramebuffer(), attachment, renderbuffer, 0);
         glad_glFramebufferRenderbufferEXT(target, attachment, renderbuffertarget, renderbuffer);
+        complete_shared_framebuffer_update();
+    }
 }
 
 void hook_glViewport(GLint x, GLint y, GLsizei width, GLsizei height)
@@ -811,18 +857,101 @@ void hook_glViewport(GLint x, GLint y, GLsizei width, GLsizei height)
     return glad_glViewport(x, y, width, height);
 }
 
+/* Bytes of an uncompressed upload, for the slow frame log. 0 when the format
+ * or type is one this does not know; the upload is still counted. */
+static uint64_t texture_bytes(GLsizei width, GLsizei height, GLenum format, GLenum type)
+{
+    unsigned components;
+    switch (format)
+    {
+    case GL_RGBA: case GL_BGRA: components = 4; break;
+    case GL_RGB: case GL_BGR: components = 3; break;
+    case GL_LUMINANCE_ALPHA: components = 2; break;
+    case GL_LUMINANCE: case GL_ALPHA: case GL_RED: case GL_DEPTH_COMPONENT: components = 1; break;
+    default: return 0;
+    }
+    unsigned componentBytes;
+    switch (type)
+    {
+    case GL_UNSIGNED_BYTE: case GL_BYTE: componentBytes = 1; break;
+    case GL_UNSIGNED_SHORT: case GL_SHORT: case GL_HALF_FLOAT: componentBytes = 2; break;
+    case GL_UNSIGNED_INT: case GL_INT: case GL_FLOAT: componentBytes = 4; break;
+    case GL_UNSIGNED_INT_8_8_8_8: case GL_UNSIGNED_INT_8_8_8_8_REV: return (uint64_t)width * height * 4;
+    default: return 0;
+    }
+    return (uint64_t)width * height * components * componentBytes;
+}
+
 void hook_glTexImage2D(unsigned int target, int level, int internalformat, int width, int height, int border, unsigned int format,
                         unsigned int type, const void *pixels)
 {
     GLsizei w = width, h = height;
     irOnTexImage2D(target, level, internalformat, &w, &h, format, type, pixels);
-    return glad_glTexImage2D(target, level, internalformat, w, h, border, format, type, pixels);
+    /* Without pixels: storage for something to render into. */
+    if (!pixels)
+        glTrace_record(GLT_EMPTY_TEXTURE, glTrace_texture(), (uint32_t)level, (uint32_t)w, (uint32_t)h);
+    uint64_t started = frameStall_begin();
+    glad_glTexImage2D(target, level, internalformat, w, h, border, format, type, pixels);
+    frameStall_end(STALL_TEXTURE, started, pixels ? texture_bytes(w, h, format, type) : 0, NULL);
+}
+
+void __attribute__((cdecl)) hook_glTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset,
+                                                 GLsizei width, GLsizei height, GLenum format, GLenum type,
+                                                 const void *pixels)
+{
+    if (!glad_glTexSubImage2D)
+        return;
+    uint64_t started = frameStall_begin();
+    glad_glTexSubImage2D(target, level, xoffset, yoffset, width, height, format, type, pixels);
+    frameStall_end(STALL_TEXTURE, started, texture_bytes(width, height, format, type), NULL);
+}
+
+void __attribute__((cdecl)) hook_glCompressedTexImage2D(GLenum target, GLint level, GLenum internalformat,
+                                                        GLsizei width, GLsizei height, GLint border,
+                                                        GLsizei imageSize, const void *data)
+{
+    if (!glad_glCompressedTexImage2D)
+        return;
+    uint64_t started = frameStall_begin();
+    glad_glCompressedTexImage2D(target, level, internalformat, width, height, border, imageSize, data);
+    frameStall_end(STALL_TEXTURE, started, imageSize > 0 ? (uint64_t)imageSize : 0, NULL);
+}
+
+void __attribute__((cdecl)) hook_glCompressedTexImage2DARB(GLenum target, GLint level, GLenum internalformat,
+                                                           GLsizei width, GLsizei height, GLint border,
+                                                           GLsizei imageSize, const void *data)
+{
+    if (!glad_glCompressedTexImage2DARB)
+        return;
+    uint64_t started = frameStall_begin();
+    glad_glCompressedTexImage2DARB(target, level, internalformat, width, height, border, imageSize, data);
+    frameStall_end(STALL_TEXTURE, started, imageSize > 0 ? (uint64_t)imageSize : 0, NULL);
+}
+
+static bool useLegacyClampToEdge;
+static LONG loggedLegacyClamp;
+
+void GLHooks_UseLegacyClampToEdge(void)
+{
+    useLegacyClampToEdge = true;
+}
+
+static bool use_edge_clamp(GLenum pname)
+{
+    if (!useLegacyClampToEdge || (pname != GL_TEXTURE_WRAP_S && pname != GL_TEXTURE_WRAP_T && pname != GL_TEXTURE_WRAP_R))
+        return false;
+    if (InterlockedExchange(&loggedLegacyClamp, 1) == 0)
+        log_info(plfGUI, "Mapping legacy GL_CLAMP texture wrapping to GL_CLAMP_TO_EDGE");
+    return true;
 }
 
 void hook_glTexParameteri(GLenum target, GLenum pname, GLint param)
 {
     if (!glad_glTexParameteri)
         return;
+
+    if (param == GL_CLAMP && use_edge_clamp(pname))
+        param = GL_CLAMP_TO_EDGE;
 
     if (pname == GL_TEXTURE_MAX_ANISOTROPY_EXT)
     {
@@ -842,6 +971,9 @@ void hook_glTexParameterf(GLenum target, GLenum pname, GLfloat param)
     if (!glad_glTexParameterf)
         return;
 
+    if (param == GL_CLAMP && use_edge_clamp(pname))
+        param = GL_CLAMP_TO_EDGE;
+
     if (pname == GL_TEXTURE_MAX_ANISOTROPY_EXT)
     {
         tfOverrideMaxAniso_f(target, &param);
@@ -859,7 +991,10 @@ void __attribute__((cdecl)) wrap_glDeleteTextures(GLsizei n, const GLuint *textu
 {
     if (textures)
         for (GLsizei i = 0; i < n; i++)
+        {
+            glTrace_record(GLT_DELETE_TEXTURE, textures[i], 0, 0, 0);
             msInvalidateTex(textures[i]);
+        }
     irOnDeleteTextures(n, textures);
     tfOnDeleteTextures(n, textures);
     if (glad_glDeleteTextures)
@@ -868,12 +1003,41 @@ void __attribute__((cdecl)) wrap_glDeleteTextures(GLsizei n, const GLuint *textu
 
 void hook_glBindTexture(GLenum target, GLuint texture)
 {
+    glTrace_noteTexture(texture);
     irOnBindTexture(target, texture);
     msResolveTex(texture);
     if(!glad_glBindTexture)
         return;
 
     glad_glBindTexture(target, texture);
+}
+
+void __attribute__((cdecl)) hook_glClear(GLbitfield mask)
+{
+    glTrace_record(GLT_CLEAR, mask, glTrace_drawFramebuffer(), 0, 0);
+    if (glad_glClear)
+        glad_glClear(mask);
+}
+
+void __attribute__((cdecl)) hook_glFinish(void)
+{
+    glTrace_record(GLT_FINISH, 0, 0, 0, 0);
+    if (glad_glFinish)
+        glad_glFinish();
+}
+
+void __attribute__((cdecl)) hook_glSetFenceNV(GLuint fence, GLenum condition)
+{
+    glTrace_record(GLT_SET_FENCE, fence, 0, 0, 0);
+    if (glad_glSetFenceNV)
+        glad_glSetFenceNV(fence, condition);
+}
+
+void __attribute__((cdecl)) hook_glFinishFenceNV(GLuint fence)
+{
+    glTrace_record(GLT_FINISH_FENCE, fence, 0, 0, 0);
+    if (glad_glFinishFenceNV)
+        glad_glFinishFenceNV(fence);
 }
 
 void __attribute__((cdecl)) hook_glScissor(GLint x, GLint y, GLsizei width, GLsizei height)
@@ -902,6 +1066,9 @@ static const GLHookEntry s_hookTable[] = {
     /* Hand-written hooks. */
     { "glViewport", (void *)&hook_glViewport },
     { "glTexImage2D", (void *)&hook_glTexImage2D },
+    { "glTexSubImage2D", (void *)&hook_glTexSubImage2D },
+    { "glCompressedTexImage2D", (void *)&hook_glCompressedTexImage2D },
+    { "glCompressedTexImage2DARB", (void *)&hook_glCompressedTexImage2DARB },
     { "glTexParameteri", (void *)&hook_glTexParameteri },
     { "glTexParameterf", (void *)&hook_glTexParameterf },
     { "glDeleteTextures", (void *)&wrap_glDeleteTextures },
@@ -951,6 +1118,10 @@ static const GLHookEntry s_hookTable[] = {
     { "glRenderbufferStorageEXT", (void *)&wrap_glRenderbufferStorageEXT },
     { "glFramebufferRenderbufferEXT", (void *)&wrap_glFramebufferRenderbufferEXT },
     { "glScissor", (void *)&hook_glScissor },
+    { "glClear", (void *)&hook_glClear },
+    { "glFinish", (void *)&hook_glFinish },
+    { "glSetFenceNV", (void *)&hook_glSetFenceNV },
+    { "glFinishFenceNV", (void *)&hook_glFinishFenceNV },
 
     /* Generated plain forwarders. */
 #define X(name, ret, params, args) { #name, (void *)&wrap_##name },

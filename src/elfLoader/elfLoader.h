@@ -10,6 +10,7 @@ typedef struct ElfLoader
     ElfFile   elf;
     bool      relocated;
     bool      initialized;
+    bool      loadFailed;
     char      path[512];
 
     void     *baseAddress;
@@ -21,6 +22,7 @@ typedef struct ElfLoader
     uint32_t  initArrayAddr;
     uint32_t  initArraySize;
     uint32_t  pltGotAddr;
+    uint32_t  tlsModule;
 } ElfLoader;
 
 
@@ -33,6 +35,9 @@ void *get_base_address(const ElfLoader *loader);
 
 void  elf_run_guest_initializers(void);
 void *elf_lookup_guest_library_symbol(const char *name);
+ElfLoader *elf_open_guest_library(const char *path);
+bool elf_is_guest_library(const void *handle);
+void *elf_guest_library_symbol(const ElfLoader *loader, const char *name);
 
 size_t elf_patch_writable_code_stubs(const char *prefix, void *(*resolver)(const char *name));
 /* Replace an imported function in every loaded module after load; returns the implementation it replaced. */

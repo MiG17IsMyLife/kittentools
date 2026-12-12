@@ -20,7 +20,7 @@
 #include "wmmt3Hasp.h"
 #include "wmmt3Disk.h"
 #include "wmmt3Network.h"
-#include "../patchlib.h"
+#include "../../utils/patchlib.h"
 #include <MinHook.h>
 
 bool wmmt3_hook(const char *name, void *replacement, void **next)

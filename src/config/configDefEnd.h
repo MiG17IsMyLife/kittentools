@@ -11,3 +11,6 @@
 #undef CFG_ipv4
 #undef RENAMED_int
 #undef RENAMED_str
+#undef RENAMED_bool
+#undef RENAMED_hex
+#undef CONFIG_DEF_RENAMED

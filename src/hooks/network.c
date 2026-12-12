@@ -1,35 +1,41 @@
 #include "../config/config.h"
-#include "../config/config.h"
 #include "../log/log.h"
 #include "network.h"
 #include <stdlib.h>
+#include <string.h>
 #include <winsock2.h>
 #include <ws2tcpip.h>
 
 
 netFunc g_netFunc = {0};
 
-struct dns_hook_entry *dns_hook_entries;
-int dns_hook_nentries;
+enum { DNS_NAME_CAPACITY = 256 };
 
-int dns_hook_push(const char *from_src, const char *to_src)
+typedef struct
 {
-    struct dns_hook_entry *newmem;
-    struct dns_hook_entry *newitem;
+    char from[DNS_NAME_CAPACITY];
+    char to[DNS_NAME_CAPACITY];
+} DnsRedirect;
 
-    newmem = realloc(dns_hook_entries, (dns_hook_nentries + 1) * sizeof(struct dns_hook_entry));
+static DnsRedirect *dnsRedirects;
+static size_t dnsRedirectCount;
 
-    if (newmem == NULL)
-    {
-        return -1;
-    }
+bool dns_hook_add(const char *from, const char *to)
+{
+    size_t fromLength = strlen(from) + 1;
+    size_t toLength = strlen(to) + 1;
+    if (fromLength > DNS_NAME_CAPACITY || toLength > DNS_NAME_CAPACITY)
+        return false;
 
-    dns_hook_entries = newmem;
-    newitem = &newmem[dns_hook_nentries++];
-    strcpy(newitem->from, from_src);
-    strcpy(newitem->to, to_src);
+    DnsRedirect *redirects = realloc(dnsRedirects, (dnsRedirectCount + 1) * sizeof(*redirects));
+    if (!redirects)
+        return false;
 
-    return 1;
+    dnsRedirects = redirects;
+    DnsRedirect *entry = &redirects[dnsRedirectCount++];
+    memcpy(entry->from, from, fromLength);
+    memcpy(entry->to, to, toLength);
+    return true;
 }
 
 void InitNetworkBridge(netFunc *netFunc)
@@ -39,31 +45,22 @@ void InitNetworkBridge(netFunc *netFunc)
 }
 
 
-void dns_entry_init()
+void dns_entry_init(void)
 {
-    int ret = 0;
-    ret = dns_hook_push("tenporouter.loc", Config.network.router);
-    if (ret == -1)
-        return;
-
-    ret = dns_hook_push("bbrouter.loc", Config.network.router);
-    if (ret == -1)
-        return;
-
-    ret = dns_hook_push("naominet.jp", Config.network.redirect);
-    if (ret == -1)
-        return;
-
-    ret = dns_hook_push("sc.naominet.jp", Config.network.redirect);
-    if (ret == -1)
-        return;
-
-    ret = dns_hook_push("ib.naominet.jp", Config.network.redirect);
-    if (ret == -1)
-        return;
+    const struct { const char *from, *to; } redirects[] = {
+        {"tenporouter.loc", Config.network.router},
+        {"bbrouter.loc", Config.network.router},
+        {"naominet.jp", Config.network.redirect},
+        {"sc.naominet.jp", Config.network.redirect},
+        {"ib.naominet.jp", Config.network.redirect},
+    };
+    for (size_t i = 0; i < sizeof(redirects) / sizeof(redirects[0]); ++i) {
+        if (!dns_hook_add(redirects[i].from, redirects[i].to))
+            return;
+    }
 }
 
-bool match_domain(const char *target, const char *pattern)
+static bool match_domain(const char *target, const char *pattern)
 {
     if (strcmp(pattern, target) == 0)
     {
@@ -99,6 +96,23 @@ bool match_domain(const char *target, const char *pattern)
     }
 
     return pattern[pattern_ptr_index] == '\0' && target[target_ptr_index] == '\0';
+}
+
+const char *dns_hook_resolve(const char *name, bool followRedirects)
+{
+    if (!name)
+        return NULL;
+
+    for (size_t i = 0; i < dnsRedirectCount; ++i) {
+        const DnsRedirect *entry = &dnsRedirects[i];
+        if (!match_domain(name, entry->from))
+            continue;
+        if (!followRedirects)
+            return entry->to;
+        log_debug(plfNetwork, "[DNS] Redirect: %s -> %s", entry->from, entry->to);
+        name = entry->to;
+    }
+    return name;
 }
 
 int handleNetworkIoctl(int fd, unsigned long request, void *argp)

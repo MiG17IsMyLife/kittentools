@@ -21,7 +21,9 @@
      .offset = CONFIG_DEF_OFFSET(s, n),                                                    \
      .defaultIpv4 = (unsigned int)(((unsigned char)d << 24) | ((unsigned char)c << 16) |   \
                                    ((unsigned char)b << 8) | (unsigned char)a)},
-#define RENAMED_int(old_s, old_n, s, n) \
-    {.type = CONFIG_ITEM_RENAMED_INT, .section = #old_s, .name = #old_n, .offset = CONFIG_DEF_OFFSET(s, n)},
-#define RENAMED_str(old_s, old_n, s, n) \
-    {.type = CONFIG_ITEM_RENAMED_STR, .section = #old_s, .name = #old_n, .offset = CONFIG_DEF_OFFSET(s, n)},
+#define CONFIG_DEF_RENAMED(old_s, old_n, s, n, item_type) \
+    {.type = item_type, .section = #old_s, .name = #old_n, .offset = CONFIG_DEF_OFFSET(s, n), .renamed = true},
+#define RENAMED_int(old_s, old_n, s, n) CONFIG_DEF_RENAMED(old_s, old_n, s, n, CONFIG_ITEM_INT)
+#define RENAMED_str(old_s, old_n, s, n) CONFIG_DEF_RENAMED(old_s, old_n, s, n, CONFIG_ITEM_STR)
+#define RENAMED_bool(old_s, old_n, s, n) CONFIG_DEF_RENAMED(old_s, old_n, s, n, CONFIG_ITEM_BOOL)
+#define RENAMED_hex(old_s, old_n, s, n) CONFIG_DEF_RENAMED(old_s, old_n, s, n, CONFIG_ITEM_HEX)

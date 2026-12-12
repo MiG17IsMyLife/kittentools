@@ -27,8 +27,8 @@
 #include <string.h>
 
 #include "namcoCardPrint.h"
+#include "namcoCardReader.h"
 #include "../config/config.h"
-#include "../games/wmmt3/wmmt3Config.h"
 #include "../log/log.h"
 
 #define IMAGE_WIDTH 640
@@ -181,7 +181,7 @@ static const char *font_name(void)
     if (!loaded)
     {
         loaded = true;
-        const char *file = Wmmt3Config.print_font_file;
+        const char *file = namcoCardReaderSettings().printFontFile;
         if (file && *file)
         {
             if (AddFontResourceExA(file, FR_PRIVATE, NULL) > 0)
@@ -190,7 +190,7 @@ static const char *font_name(void)
                 log_warn(plfMisc, "Card print: could not load %s, using an installed font", file);
         }
     }
-    const char *name = Wmmt3Config.print_font_name;
+    const char *name = namcoCardReaderSettings().printFontName;
     return name && *name ? name : "MS Gothic";
 }
 
@@ -466,7 +466,7 @@ static void lay_out(const uint8_t *text, size_t length, int firstLine)
 
 static const char *template_setting(void)
 {
-    const char *setting = Wmmt3Config.print_template;
+    const char *setting = namcoCardReaderSettings().printTemplate;
     return setting && *setting ? setting : NULL;
 }
 

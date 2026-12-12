@@ -8,6 +8,7 @@
 #include "../hooks/x11.h"
 #include "../hooks/glx.h"
 #include "../hooks/glut.h"
+#include "../graphics/frameStall.h"
 #include "../graphics/gpuCompat.h"
 #include "symbol.h"
 #include "../log/log.h"
@@ -655,7 +656,8 @@ const char *hook_CgGetProgramString(char *program, int pname)
 }
 
 
-char *hook_CgCreateProgram(size_t *context, int program_type, const char *program, int profile, const char *entry, const char **args)
+static char *create_cg_program(size_t *context, int program_type, const char *program, int profile, const char *entry,
+                                const char **args)
 {
     static const char *op6150[] = {"NumTemps=31", "MaxInstructions=1024", "MaxAddressRegs=1", "MaxLocalParams=256", NULL};
     static const char *op7000[] = {"NumTemps=256",
@@ -748,6 +750,14 @@ char *hook_CgCreateProgram(size_t *context, int program_type, const char *progra
     return result;
 }
 
+char *hook_CgCreateProgram(size_t *context, int program_type, const char *program, int profile, const char *entry, const char **args)
+{
+    uint64_t started = frameStall_begin();
+    char *result = create_cg_program(context, program_type, program, profile, entry, args);
+    frameStall_end(STALL_SHADER, started, 0, entry);
+    return result;
+}
+
 void hook_glProgramParameters4fvNV(GLenum target, GLuint index, GLsizei count, const GLfloat *v)
 {
     wrap_glProgramEnvParameters4fvEXT(target, index, count, v);
@@ -799,6 +809,16 @@ void graphicsBridge_initBridges(void)
     symbol_register("XF86VidModeSetViewPort", hook_XF86VidModeSetViewPort, NULL);
     symbol_register("XF86VidModeGetViewPort", hook_XF86VidModeGetViewPort, NULL);
     symbol_register("XOpenDisplay", hook_XOpenDisplay, NULL);
+    symbol_register("XRootWindow", hook_XRootWindow, NULL);
+    symbol_register("XGetWindowAttributes", hook_XGetWindowAttributes, NULL);
+    symbol_register("XMoveResizeWindow", hook_XMoveResizeWindow, NULL);
+    symbol_register("XRaiseWindow", hook_XRaiseWindow, NULL);
+    symbol_register("XChangeProperty", hook_XChangeProperty, NULL);
+    symbol_register("XCreateGC", hook_XCreateGC, NULL);
+    symbol_register("XFreeGC", hook_XFreeGC, NULL);
+    symbol_register("XCreatePixmap", hook_XCreatePixmap, NULL);
+    symbol_register("XSetForeground", hook_XSetForeground, NULL);
+    symbol_register("XFillRectangle", hook_XFillRectangle, NULL);
     symbol_register("XCloseDisplay", hook_XCloseDisplay, NULL);
     symbol_register("XInitThreads", hook_XInitThreads, NULL);
     symbol_register("XLockDisplay", hook_XLockDisplay, NULL);
@@ -845,7 +865,15 @@ void graphicsBridge_initBridges(void)
     symbol_register("glXGetCurrentDisplay", hook_GlxGetCurrentDisplay, NULL);
     symbol_register("glXGetCurrentDrawable", hook_GlxGetCurrentDrawable, NULL);
     symbol_register("glXGetCurrentContext", hook_GlxGetCurrentContext, NULL);
+    symbol_register("glXGetCurrentReadDrawable", hook_GlxGetCurrentDrawable, NULL);
+    symbol_register("glXGetProcAddress", hook_GlxGetProcAddress, NULL);
     symbol_register("glXGetProcAddressARB", hook_GlxGetProcAddress, NULL);
+    symbol_register("glXChooseFBConfig", hook_GlxChooseFBConfig, NULL);
+    symbol_register("glXCreateNewContext", hook_GlxCreateNewContext, NULL);
+    symbol_register("glXMakeContextCurrent", hook_GlxMakeContextCurrent, NULL);
+    symbol_register("glXCopyContext", hook_GlxCopyContext, NULL);
+    symbol_register("glXQueryContext", hook_GlxQueryContext, NULL);
+    symbol_register("glXWaitGL", hook_GlxWaitGL, NULL);
     symbol_register("glXQueryExtensionsString", hook_GlxQueryExtensionsString, NULL);
     symbol_register("glXQueryServerString", hook_GlxQueryServerString, NULL);
     symbol_register("glXGetClientString", hook_GlxGetClientString, NULL);

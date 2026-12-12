@@ -29,6 +29,29 @@ void initFpsLimiter(int _fpsNum, int _fpsDen, bool busyWait)
 static int g_ftState;
 static LONGLONG g_ftLimitStart, g_ftLimitEnd;
 
+/* The guest's retrace thread and the presenter share the same frame clock. */
+uint64_t fpsLimiterVideoSyncCount(void)
+{
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    return (now.QuadPart - g_qpc_start) * qpc_per_frame_den / qpc_per_frame_num;
+}
+
+void fpsLimiterWaitVideoSync(uint64_t frame)
+{
+    LONGLONG deadline = g_qpc_start + (LONGLONG)((frame * qpc_per_frame_num + qpc_per_frame_den - 1) / qpc_per_frame_den);
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    while (now.QuadPart < deadline)
+    {
+        if (deadline - now.QuadPart > g_qpc_freq.QuadPart / 500)
+            Sleep(1);
+        else
+            SwitchToThread();
+        QueryPerformanceCounter(&now);
+    }
+}
+
 void fpsLimiter()
 {
     LARGE_INTEGER now;

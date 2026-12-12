@@ -9,7 +9,7 @@ static JVSStatus JvsDecode();
 static JVSStatus JvsEncode(JVSPacket *packet, int* packetSize);
 
 /* The in and out buffer used to read and write to and from */
-unsigned char outputBuffer[JVS_MAX_PACKET_SIZE];
+static unsigned char outputBuffer[2 * JVS_MAX_PACKET_SIZE + 1];
 
 unsigned char *getOutputBuffer()
 {
@@ -21,6 +21,7 @@ int senseLine = 3;
 pthread_mutex_t jvsMutex = PTHREAD_MUTEX_INITIALIZER;
 
 JVSIO io = {0};
+static JVSIOType boardType;
 
 static inline uint8_t JvsRead() {
     if (io.m_nInIdx < JVS_MAX_PACKET_SIZE) return io.m_jvsInData[io.m_nInIdx++];
@@ -42,10 +43,14 @@ static inline void JvsWrite16(uint16_t data)
 static void cmd_read_analogs() {
     uint16_t analogs[8];
     uint8_t nanalogs = (uint8_t)JvsRead();
+    if (nanalogs > sizeof(analogs) / sizeof(analogs[0])) {
+        JvsWrite(REPORT_PARAMETER_ERROR2);
+        return;
+    }
 
     JvsWrite(REPORT_SUCCESS);
     memset(analogs, 0, sizeof(analogs));
-    if (io.ops->read_analogs) {
+    if (io.ops && io.ops->read_analogs) {
         io.ops->read_analogs(analogs, nanalogs);
     }
 
@@ -56,11 +61,14 @@ static void cmd_read_analogs() {
 
 static void cmd_read_coins() {
     uint8_t coin_count = (uint8_t)JvsRead();
+    if (coin_count > io.capabilities.coins) {
+        JvsWrite(REPORT_PARAMETER_ERROR2);
+        return;
+    }
     JvsWrite(REPORT_SUCCESS);
-    uint16_t ncoins;
     for (uint8_t slot = 0; slot < coin_count; slot++) {
-        ncoins = 0;
-        if (io.ops->read_coin_counter)
+        uint16_t ncoins = io.state.coinCount[slot];
+        if (io.ops && io.ops->read_coin_counter)
             io.ops->read_coin_counter(slot, &ncoins);
         JvsWrite16(ncoins);
     }
@@ -72,6 +80,10 @@ static JVSStatus cmd_read_switches() {
     struct io3_switch_state state;
 
     if (io.capabilities.switches > 16 && switch_bytes >= 1 && switch_bytes <= 3) {
+        if (players > io.capabilities.players) {
+            JvsWrite(REPORT_PARAMETER_ERROR2);
+            return JVS_STATUS_ERROR;
+        }
         JvsWrite(REPORT_SUCCESS);
         memset(&state, 0, sizeof(state));
         if (io.ops && io.ops->read_switches)
@@ -94,7 +106,7 @@ static JVSStatus cmd_read_switches() {
     JvsWrite(REPORT_SUCCESS);
 
     memset(&state, 0, sizeof(state));
-    if (io.ops->read_switches)
+    if (io.ops && io.ops->read_switches)
         io.ops->read_switches(&state);
 
     JvsWrite(state.system);
@@ -110,6 +122,7 @@ static JVSStatus cmd_read_switches() {
 
 int initJVS(JVSIOType type)
 {
+    boardType = type;
     switch (type)
     {
     case SEGA_TYPE_1:
@@ -164,6 +177,26 @@ int initJVS(JVSIOType type)
         strcpy(io.capabilities.name, "namco ltd.;FCA-1;Ver1.00;JPN,Multipurpose + Rotary Encoder");
     }
     break;
+
+    case NAMCO_NA_JV:
+    {
+        io.capabilities = (JVSCapabilities){
+            /* 5DX+ Drive Unit manual, section 7-8-6, printed page 46. */
+            .name = "namco ltd.;NA-JV;Ver4.00;JPN,Multipurpose.",
+            .commandVersion = 0x31,
+            .jvsVersion = 0x31,
+            .commsVersion = 0x31,
+            .players = 2,
+            .switches = 24,
+            .coins = 2,
+            .analogueInChannels = 8,
+            .analogueInBits = 16,
+            .keypad = 1,
+            .generalPurposeOutputs = 20,
+            .analogueOutChannels = 2,
+        };
+    }
+    break;
     }
 
     for (int analogueChannels = 0; analogueChannels < io.capabilities.analogueInChannels; analogueChannels++)
@@ -175,6 +208,7 @@ int initJVS(JVSIOType type)
     for (int player = 0; player < io.capabilities.coins; player++)
         io.state.coinCount[player] = 0;
 
+    io.deviceID = -1;
     senseLine = 3;
     log_info(plfJvs, "JVS initialized");
     return 0;
@@ -231,8 +265,10 @@ JVSStatus JvsHandle(int *packetSize)
 
 JVSStatus JvsHandleUnescaped(const uint8_t *packet, size_t length, int *packetSize)
 {
-    if (length < 3 || length + 1 > JVS_MAX_PACKET_SIZE || (size_t)packet[1] + 2 != length)
+    if (length < 3 || length >= JVS_MAX_PACKET_SIZE || (size_t)packet[1] + 2 != length)
         return JVS_STATUS_ERROR;
+    if (packet[0] != BROADCAST && packet[0] != io.deviceID)
+        return JVS_STATUS_NOT_FOR_US;
 
     uint8_t checksum = 0;
     for (size_t i = 0; i + 1 < length; i++)
@@ -251,6 +287,83 @@ JVSStatus JvsHandleUnescaped(const uint8_t *packet, size_t length, int *packetSi
 
     JvsProcess(packetSize);
     return JVS_STATUS_SUCCESS;
+}
+
+static void cmd_namco_specific(unsigned int payloadEnd)
+{
+    if (boardType != NAMCO_NA_JV) {
+        /* The N2 master accepts a single report for the rest of the packet. */
+        JvsWrite(REPORT_SUCCESS);
+        io.m_nInIdx = payloadEnd;
+        return;
+    }
+    if (io.m_nInIdx == payloadEnd) {
+        JvsWrite(REPORT_PARAMETER_ERROR2);
+        return;
+    }
+
+    enum {
+        NA_JV_PORT_STATUS = 0x03,
+        NA_JV_SERIAL_WRITE = 0x05,
+        NA_JV_SERIAL_READ = 0x15,
+        NA_JV_SERIAL_SETUP = 0x16,
+        NA_JV_SERIAL_POLL = 0x18,
+    };
+    uint8_t subcommand = JvsRead();
+    unsigned int argumentCount;
+    switch (subcommand) {
+    case NA_JV_PORT_STATUS:
+        argumentCount = 0;
+        break;
+    case NA_JV_SERIAL_WRITE:
+        if (io.m_nInIdx == payloadEnd) {
+            JvsWrite(REPORT_PARAMETER_ERROR2);
+            return;
+        }
+        argumentCount = JvsRead();
+        break;
+    case NA_JV_SERIAL_READ:
+    case NA_JV_SERIAL_SETUP:
+        argumentCount = 2;
+        break;
+    case NA_JV_SERIAL_POLL:
+        argumentCount = 4;
+        break;
+    default:
+        JvsWrite(REPORT_PARAMETER_ERROR2);
+        io.m_nInIdx = payloadEnd;
+        return;
+    }
+
+    if (argumentCount > payloadEnd - io.m_nInIdx) {
+        JvsWrite(REPORT_PARAMETER_ERROR2);
+        io.m_nInIdx = payloadEnd;
+        return;
+    }
+    const uint8_t *args = io.m_jvsInData + io.m_nInIdx;
+    io.m_nInIdx += argumentCount;
+    JvsWrite(REPORT_SUCCESS);
+    if (subcommand == NA_JV_SERIAL_WRITE) {
+        if (io.ops && io.ops->serial_write)
+            io.ops->serial_write(args, argumentCount);
+        /* The master advances its send queue by the acknowledged byte count. */
+        JvsWrite(argumentCount);
+        JvsWrite(0);
+    } else if (subcommand == NA_JV_SERIAL_READ && io.ops && io.ops->serial_read) {
+        uint8_t reply[UINT8_MAX];
+        /* The first argument acknowledges earlier serial bytes, the second
+         * limits this read. Bytes are consumed when queued for the master. */
+        size_t space = io.m_nOutIdx < JVS_MAX_PACKET_SIZE - 1 ?
+                       JVS_MAX_PACKET_SIZE - io.m_nOutIdx - 1 : 0;
+        size_t limit = args[1] < space ? args[1] : space;
+        size_t count = io.ops->serial_read(reply, limit);
+        JvsWrite(count);
+        for (size_t i = 0; i < count; ++i)
+            JvsWrite(reply[i]);
+    } else if (subcommand != NA_JV_SERIAL_SETUP) {
+        /* The virtual board has no serial input pending. */
+        JvsWrite(0);
+    }
 }
 
 static void JvsProcess(int *packetSize)
@@ -274,6 +387,9 @@ static void JvsProcess(int *packetSize)
             {
                 io.deviceID = -1;
                 senseLine = 3;
+                if (io.ops && io.ops->reset && io.m_nInIdx < inPkt->m_nBytes + 2 &&
+                    io.m_jvsInData[io.m_nInIdx] == CMD_RESET_ARG)
+                    io.ops->reset();
             }
             break;
             
@@ -382,10 +498,20 @@ static void JvsProcess(int *packetSize)
             case CMD_WRITE_GPO:
             {
                 uint8_t gpoCount = JvsRead();
-                for (int i = 0; i < gpoCount; i++)
-                {
-                    JvsRead();
+                if (gpoCount > inPkt->m_nBytes + 2 - io.m_nInIdx) {
+                    io.m_nInIdx = inPkt->m_nBytes + 2;
+                    JvsWrite(REPORT_PARAMETER_ERROR2);
+                    break;
                 }
+                uint32_t outputs = 0;
+                for (size_t i = 0; i < gpoCount; i++)
+                {
+                    uint8_t byte = JvsRead();
+                    if (i < sizeof(outputs))
+                        outputs |= (uint32_t)byte << (8 * i);
+                }
+                if (io.ops && io.ops->write_gpio)
+                    io.ops->write_gpio(outputs);
                 JvsWrite(REPORT_SUCCESS);
             }
             break;
@@ -399,9 +525,7 @@ static void JvsProcess(int *packetSize)
 
             case CMD_NAMCO_SPECIFIC:
             {
-                /* Namco's own payload; the N2 master only wants the ack. */
-                JvsWrite(REPORT_SUCCESS);
-                io.m_nInIdx = inPkt->m_nBytes + 2;
+                cmd_namco_specific(inPkt->m_nBytes + 2);
             }
             break;
 
@@ -438,9 +562,12 @@ static void JvsProcess(int *packetSize)
                 cAmount[1] = JvsRead();
                 int coin_decrement = ((int)(cAmount[1]) | ((int)(cAmount[0]) << 8));
 
+                if (slot_index < 0 || slot_index >= io.capabilities.coins)
+                {
+                    JvsWrite(REPORT_PARAMETER_ERROR2);
+                    break;
+                }
                 JvsWrite(REPORT_SUCCESS);
-
-                /* Prevent underflow of coins */
                 if (coin_decrement > io.state.coinCount[slot_index])
                     coin_decrement = io.state.coinCount[slot_index];
                 io.state.coinCount[slot_index] -= coin_decrement;

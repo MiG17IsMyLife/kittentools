@@ -54,6 +54,8 @@ typedef uint32_t Elf32_Off;
 #define PT_NOTE     4
 #define PT_SHLIB    5
 #define PT_PHDR     6
+#define PT_TLS      7
+#define PF_X        1
 
 /* Section header types */
 #define SHT_NULL        0
@@ -80,6 +82,7 @@ typedef uint32_t Elf32_Off;
 #define STT_FUNC     2
 #define STT_SECTION  3
 #define STT_FILE     4
+#define STT_TLS      6
 
 /* Dynamic tags */
 #define DT_NULL          0
@@ -127,6 +130,8 @@ typedef uint32_t Elf32_Off;
 #define R_386_GLOB_DAT   6
 #define R_386_JMP_SLOT   7
 #define R_386_RELATIVE   8
+#define R_386_TLS_DTPMOD32 35
+#define R_386_TLS_DTPOFF32 36
 
 typedef struct {
     unsigned char e_ident[EI_NIDENT];
@@ -212,12 +217,15 @@ typedef struct {
     Elf32_Shdr  *shdrs;      /* e_shnum entries (heap-allocated copy) */
     const char  *shstrtab;   /* pointer into rawData (section name table) */
     size_t       shstrtabSize;
-    char        *rawData;    /* entire file contents (malloc'd) */
+    const char  *rawData;    /* entire ELF image */
     size_t       rawSize;
+    char        *fileBuffer; /* owned only for images loaded from a file */
 } ElfFile;
 
 /* Load and parse an ELF file. Returns true on success. */
 bool load_elf32(ElfFile *elf, const char *path);
+/* The caller's image must stay valid until the ElfFile is freed. */
+bool load_elf32_from_memory(ElfFile *elf, const void *data, size_t size);
 void free_elf32(ElfFile *elf);
 
 /* Header accessors */

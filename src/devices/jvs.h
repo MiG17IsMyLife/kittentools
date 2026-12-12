@@ -128,12 +128,14 @@ struct io3_switch_state {
 };
 
 typedef struct JVS_OPS {
-    void (*reset)();
+    void (*reset)(void);
     void (*write_gpio)(uint32_t state);
     void (*read_switches)(struct io3_switch_state *out);
     void (*read_analogs)(uint16_t *analogs, uint8_t nanalogs);
     void (*read_rotarys)(uint16_t *rotaries, uint8_t nrotaries);
     void (*read_coin_counter)(uint8_t slot_no, uint16_t *out);
+    void (*serial_write)(const uint8_t *bytes, size_t count);
+    size_t (*serial_read)(uint8_t *bytes, size_t count);
 }JVS_OPS;
 
 typedef struct

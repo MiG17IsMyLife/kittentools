@@ -20,11 +20,14 @@
 #include "../log/log.h"
 #include "symbol.h"
 #include "elfLoader.h"
+#include "guestProcess.h"
 
 long long __divdi3(long long a, long long b);
 unsigned long long __udivdi3(unsigned long long a, unsigned long long b);
 unsigned long long __umoddi3(unsigned long long a, unsigned long long b);
 unsigned long long __fixunsdfdi(double a);
+/* libgcc: x raised to the integer power n, in 80-bit long double (the same layout as the guest's). */
+long double __powixf2(long double x, int n);
 unsigned long long __fixunssfdi(float a);
 
 struct linux_utimbuf;
@@ -55,7 +58,6 @@ int hook_kill(int pid, int sig);
 int hook_wait(int *wstatus);
 int hook_raise(int sig);
 
-int hook_poll(struct pollfd *fds, int nfds, int timeout);
 
 int hook_wmemcmp(const uint32_t *s1, const uint32_t *s2, size_t n);
 uint32_t *hook_wmemcpy(uint32_t *dest, const uint32_t *src, size_t n);
@@ -128,6 +130,7 @@ void libcBridge_initBridges(void)
     symbol_register("vsnprintf", vsnprintf, NULL);
     symbol_register("fscanf", hook_fscanf, NULL);
     symbol_register("sscanf", sscanf, NULL);
+    symbol_register("__isoc99_sscanf", sscanf, NULL);
     symbol_register("index", strchr, NULL);
 
     symbol_register("time", hook_time, NULL);
@@ -145,7 +148,7 @@ void libcBridge_initBridges(void)
 
     symbol_register("abort", abort, NULL);
     symbol_register("exit", exit, NULL);
-    symbol_register("_exit", exit, NULL);
+    symbol_register("_exit", _exit, NULL);
 
     symbol_register("__cxa_atexit", hook_cxa_atexit, NULL);
 
@@ -159,6 +162,7 @@ void libcBridge_initBridges(void)
     symbol_register("__udivdi3", __udivdi3, NULL);
     symbol_register("__umoddi3", __umoddi3, NULL);
     symbol_register("__fixunsdfdi", __fixunsdfdi, NULL);
+    symbol_register("__powixf2", __powixf2, NULL);
     symbol_register("__fixunssfdi", __fixunssfdi, NULL);
 
     symbol_register("system", hook_system, NULL);
@@ -177,7 +181,6 @@ void libcBridge_initBridges(void)
     symbol_register("random", glibcRandom_random, NULL);
     symbol_register("srandom", glibcRandom_srandom, NULL);
     symbol_register("raise", hook_raise, NULL);
-    symbol_register("poll", hook_poll, NULL);
     symbol_register("realpath", hook_realpath, NULL);
     symbol_register("popen", hook_popen, NULL);
     symbol_register("pclose", hook_pclose, NULL);
@@ -225,7 +228,7 @@ int hook_printf(const char *format, ...)
     char msg[1024];
 
     int ret = vsnprintf(msg, sizeof(msg), format, args);
-    log_game(plfPrintf, msg);
+    log_game(plfPrintf, "%s", msg);
 
     va_end(args);
     return ret;
@@ -234,17 +237,8 @@ int hook_printf(const char *format, ...)
 int hook_fprintf(void *stream, const char *format, ...)
 {
     va_list args;
-    int ret = 0;
     va_start(args, format);
-    char msg[1024];
-
-    if (stream != stdout && stream != stderr)
-        ret = vfprintf((FILE *)stream, format, args);
-    else
-    {
-        ret = vsnprintf(msg, sizeof(msg), format, args);
-        log_game(plfFprintf, msg);
-    }
+    int ret = hook_vfprintf(stream, format, args);
     va_end(args);
     return ret;
 }
@@ -262,11 +256,13 @@ int hook_snprintf(char *buffer, size_t count, const char *format, ...)
 
 int hook_vfprintf(void *stream, const char *format, va_list args)
 {
-    if (stream == NULL)
-    {
-        stream = stdout;
-    }
-    return vfprintf((FILE *)stream, format, args);
+    if (stream && stream != stdout && stream != stderr)
+        return vfprintf((FILE *)stream, format, args);
+    char message[1024];
+    int result = vsnprintf(message, sizeof(message), format, args);
+    if (result >= 0)
+        log_game(plfFprintf, "%s", message);
+    return result;
 }
 
 int hook_fscanf(FILE *stream, const char *format, ...)
@@ -432,6 +428,8 @@ char *hook_ctime_r(const time_t *clock, char *buf) {
 
 int hook_fork(void)
 {
+    if (guest_process_replay_enabled())
+        return guest_process_fork();
     log_debug(plfBridges, "fork() called - returning fake parent PID 1000");
     return 1000;
 }
@@ -486,6 +484,8 @@ int hook_raise(int sig)
 int hook_kill(int pid, int sig)
 {
     int my_pid = _getpid();
+    if (guest_process_replay_enabled() && pid > 0 && pid != my_pid)
+        return guest_process_kill(pid, sig);
     log_debug(plfBridges, "kill(%d, %d) called", pid, sig);
 
     if (pid == my_pid || pid == 0)
@@ -515,17 +515,6 @@ int hook_wait(int *wstatus)
         *wstatus = 0;
     errno = ECHILD;
     return -1;
-}
-
-int hook_poll(struct pollfd *fds, int nfds, int timeout)
-{
-    log_trace(plfBridges, "Intercepted poll");
-
-    for (int i = 0; i < nfds; i++)
-    {
-        fds[i].revents = 0;
-    }
-    return 0;
 }
 
 int hook_wmemcmp(const uint32_t *s1, const uint32_t *s2, size_t n) {
@@ -695,10 +684,16 @@ struct tm *hook_localtime_r(const time_t *timep, struct tm *result)
     return NULL;
 }
 
+static __thread char *guestDlError;
+
 void *hook_dlopen(const char *filename, int flags)
 {
     if (!filename)
         return (void *)-1; // RTLD_DEFAULT handle
+
+    ElfLoader *loader = elf_open_guest_library(filename);
+    if (loader)
+        return loader;
 
     hook_load_needed_library(filename);
 
@@ -707,6 +702,13 @@ void *hook_dlopen(const char *filename, int flags)
 
 void *hook_dlsym(void *handle, const char *symbol)
 {
+    if (elf_is_guest_library(handle))
+    {
+        void *address = elf_guest_library_symbol(handle, symbol);
+        if (!address)
+            guestDlError = "Symbol not exported by guest library";
+        return address;
+    }
     void *func = hook_resolve_symbol(symbol);
     return func;
 }
@@ -718,6 +720,8 @@ int hook_dlclose(void *handle)
 
 char *hook_dlerror()
 {
-    return NULL;
+    char *error = guestDlError;
+    guestDlError = NULL;
+    return error;
 }
 

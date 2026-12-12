@@ -5,11 +5,13 @@
 #include <io.h>
 #include <fcntl.h>
 #include <direct.h>
+#include <errno.h>
 #include <windows.h>
 #include "../hooks/file.h"
 #include "elfLoader.h"
 #include "file.h"
 #include "libc.h"
+#include "memory.h"
 #include "symbol.h"
 #include "../log/log.h"
 #include "../config/config.h"
@@ -23,6 +25,11 @@ int hook_fputc(int c, FILE *stream);
 void *hook_opendir(const char *name);
 struct linux_dirent *hook_readdir(void *dirp);
 int hook_closedir(void *dirp);
+typedef int (*guest_dirent_filter)(const struct linux_dirent *entry);
+typedef int (*guest_dirent_compare)(const void *left, const void *right);
+static int guest_scandir(const char *path, struct linux_dirent ***namelist,
+                         guest_dirent_filter filter, guest_dirent_compare compare);
+static int guest_alphasort(const void *left, const void *right);
 
 int hook_unlink(const char *pathname);
 int hook_remove(const char *pathname);
@@ -46,6 +53,35 @@ long hook_pathconf(const char *path, int name);
 int hook_pipe(int fds[2]);
 static int myStatImpl(const char *path, void *buf, bool use_stat64);
 
+static int guest_access(const char *path, int mode)
+{
+    if (!path || (mode & ~7))
+    {
+        errno = EINVAL;
+        return -1;
+    }
+    char mapped[KITTEN_PATH_MAX];
+    return _access(mapGuestTmpPath(path, mapped), mode & 6);
+}
+
+static int guest_open_two(const char *path, int flags)
+{
+    if ((flags & 0x40) || (flags & 0x410000) == 0x410000)
+    {
+        errno = EINVAL;
+        return -1;
+    }
+    return hook_open(path, flags);
+}
+
+static int guest_ftruncate64(int fd, int64_t size)
+{
+    int error = _chsize_s(fd, size);
+    if (!error)
+        return 0;
+    errno = error;
+    return -1;
+}
 
 void filesystemBridge_initBridges(void)
 {
@@ -79,6 +115,8 @@ void filesystemBridge_initBridges(void)
     symbol_register("write", hook_write, NULL);
     symbol_register("close", hook_close, NULL);
     symbol_register("open", hook_open, NULL);
+    symbol_register("__open_2", guest_open_two, NULL);
+    symbol_register("access", guest_access, NULL);
     symbol_register("fdopen", hook_fdopen, NULL);
     symbol_register("setvbuf", setvbuf, NULL);
     symbol_register("writev", hook_writev, NULL);
@@ -90,6 +128,8 @@ void filesystemBridge_initBridges(void)
     symbol_register("opendir", hook_opendir, NULL);
     symbol_register("readdir", hook_readdir, NULL);
     symbol_register("closedir", hook_closedir, NULL);
+    symbol_register("scandir", guest_scandir, NULL);
+    symbol_register("alphasort", guest_alphasort, NULL);
 
     symbol_register("unlink", hook_unlink, NULL);
     symbol_register("remove", hook_remove, NULL);
@@ -109,6 +149,10 @@ void filesystemBridge_initBridges(void)
     symbol_register("readdir64_r", hook_readdir64_r, NULL);
     symbol_register("statvfs64", hook_statvfs64, NULL);
     symbol_register("ftruncate", hook_ftruncate, NULL);
+    symbol_register("ftruncate64", guest_ftruncate64, NULL);
+    symbol_register("fsync", _commit, NULL);
+    symbol_register("fdatasync", _commit, NULL);
+    symbol_register("sync", hook_sync, NULL);
     symbol_register("rename", hook_rename, NULL);
     symbol_register("chdir", hook_chdir, NULL);
     symbol_register("chmod", hook_ret_zero, NULL);
@@ -287,14 +331,17 @@ char *hook_getcwd(char *buf, size_t size)
         return NULL;
     size_t len = strlen(tmp) + 1;
     if (size > 0 && size < len)
-        len = size;
+    {
+        free(tmp);
+        errno = ERANGE;
+        return NULL;
+    }
     char *aligned_ptr = (char *)_aligned_malloc(len, 16);
     if (aligned_ptr)
     {
-        strncpy(aligned_ptr, tmp, len);
-        aligned_ptr[len - 1] = '\0';
+        memcpy(aligned_ptr, tmp, len);
     }
-    _aligned_free(tmp);
+    free(tmp);
     return aligned_ptr;
 }
 
@@ -396,6 +443,85 @@ int hook_closedir(void *dirp)
     return 0;
 }
 
+/* The guest's dirent ends at d_name (offset 11 on i386), as glibc's does. */
+_Static_assert(offsetof(struct linux_dirent, d_name) == 11, "Linux i386 dirent name offset");
+
+struct dirent_list
+{
+    struct linux_dirent **entries;
+    size_t count;
+    size_t capacity;
+};
+
+static void free_dirent_list(struct dirent_list *list)
+{
+    while (list->count > 0)
+        hook_free(list->entries[--list->count]);
+    hook_free(list->entries);
+}
+
+/* Copy one entry into its own guest allocation, growing the array as glibc does. */
+static bool append_dirent(struct dirent_list *list, const struct linux_dirent *entry)
+{
+    if (list->count == list->capacity)
+    {
+        size_t capacity = list->capacity ? list->capacity * 2 : 10;
+        struct linux_dirent **entries = hook_realloc(list->entries, capacity * sizeof(*entries));
+        if (!entries)
+            return false;
+        list->entries = entries;
+        list->capacity = capacity;
+    }
+    size_t size = offsetof(struct linux_dirent, d_name) + strlen(entry->d_name) + 1;
+    struct linux_dirent *copy = hook_malloc(size);
+    if (!copy)
+        return false;
+    memcpy(copy, entry, size);
+    list->entries[list->count++] = copy;
+    return true;
+}
+
+/*
+ * glibc scandir: read every entry, keep those the filter accepts, copy each into
+ * its own guest allocation, sort the array with the comparator and hand it over.
+ * The caller frees each entry and the array with free().
+ */
+static int guest_scandir(const char *path, struct linux_dirent ***namelist,
+                         guest_dirent_filter filter, guest_dirent_compare compare)
+{
+    void *dir = hook_opendir(path);
+    if (!dir)
+        return -1;
+
+    struct dirent_list list = {0};
+    struct linux_dirent *entry;
+    bool complete = true;
+    while (complete && (entry = hook_readdir(dir)) != NULL)
+    {
+        if (!filter || filter(entry))
+            complete = append_dirent(&list, entry);
+    }
+    hook_closedir(dir);
+    if (!complete)
+    {
+        free_dirent_list(&list);
+        errno = ENOMEM;
+        return -1;
+    }
+
+    if (compare && list.count > 1)
+        qsort(list.entries, list.count, sizeof(*list.entries), compare);
+    *namelist = list.entries;
+    return (int)list.count;
+}
+
+static int guest_alphasort(const void *left, const void *right)
+{
+    const struct linux_dirent *const *a = left;
+    const struct linux_dirent *const *b = right;
+    return strcoll((*a)->d_name, (*b)->d_name);
+}
+
 
 int hook_unlink(const char *pathname)
 {
@@ -448,14 +574,27 @@ static void CopyStatVer3(const struct _stat64 *src, void *dst_ptr)
     dst->st_mode |= (src->st_mode & 0777);
 }
 
-static void CopyStat64(const struct _stat64 *src, void *dst_ptr)
+/* The version selects the glibc layout within the stat64 family. It does not
+ * change the width of the size, block count or inode. */
+_Static_assert(sizeof(struct linux_stat64) == 96, "Linux i386 stat64 size");
+_Static_assert(offsetof(struct linux_stat64, st_size) == 44, "Linux i386 stat64 size offset");
+_Static_assert(offsetof(struct linux_stat64, st_ino) == 88, "Linux i386 stat64 inode offset");
+
+static void CopyStat64(const struct _stat64 *src, void *dst_ptr, HANDLE handle)
 {
-    struct linux_stat64_safe dst;
+    struct linux_stat64 dst;
     memset(&dst, 0, sizeof(dst));
 
     dst.st_dev = (unsigned long long)src->st_dev;
     dst.__st_ino = (uint32_t)src->st_ino;
     dst.st_ino = (unsigned long long)src->st_ino;
+    BY_HANDLE_FILE_INFORMATION info;
+    if (handle != INVALID_HANDLE_VALUE && GetFileInformationByHandle(handle, &info))
+    {
+        dst.st_dev = info.dwVolumeSerialNumber;
+        dst.__st_ino = info.nFileIndexLow;
+        dst.st_ino = ((uint64_t)info.nFileIndexHigh << 32) | info.nFileIndexLow;
+    }
     dst.st_nlink = src->st_nlink;
     dst.st_uid = src->st_uid;
     dst.st_gid = src->st_gid;
@@ -483,19 +622,25 @@ static void CopyStat64(const struct _stat64 *src, void *dst_ptr)
 
 static int myStatImpl(const char *path, void *buf, bool use_stat64)
 {
+    /* Same directories open and fopen serve, so a stat before fopen agrees. */
+    char mappedPath[KITTEN_PATH_MAX];
+    const char *mapped = file_mapped_directory_path(path, mappedPath);
+    if (mapped)
+        path = mapped;
+
     if (strncmp(path, "/tmp", 4) == 0)
         path += 1;
 
     if (strncmp(path, "/var/tmp", 8) == 0)
         path += 5;
 
-    if (path && (strstr(path, "/dev/") != NULL || strstr(path, "i2c/") != NULL || strstr(path, "ttyS") != NULL))
+    if (!mapped && path && (strstr(path, "/dev/") != NULL || strstr(path, "i2c/") != NULL || strstr(path, "ttyS") != NULL))
     {
         log_debug(plfBridges, "stat: Spoofing virtual device for %s", path);
 
         if (use_stat64)
         {
-            struct linux_stat64_safe *s = (struct linux_stat64_safe *)buf;
+            struct linux_stat64 *s = buf;
             memset(s, 0, sizeof(*s));
             s->st_mode = LINUX_S_IFCHR | 0666;
             s->st_rdev = 1;
@@ -522,7 +667,12 @@ static int myStatImpl(const char *path, void *buf, bool use_stat64)
 
     if (use_stat64)
     {
-        CopyStat64(&win_stat, buf);
+        HANDLE handle = CreateFileA(path, FILE_READ_ATTRIBUTES,
+                                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                    NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+        CopyStat64(&win_stat, buf, handle);
+        if (handle != INVALID_HANDLE_VALUE)
+            CloseHandle(handle);
     }
     else
     {
@@ -557,14 +707,7 @@ int hook_fxstat64(int ver, int fd, struct linux_stat64 *buf)
     if (_fstat64(fd, &win_stat) != 0)
         return -1;
 
-    if (ver == 3)
-    {
-        CopyStatVer3(&win_stat, buf);
-    }
-    else
-    {
-        CopyStat64(&win_stat, buf);
-    }
+    CopyStat64(&win_stat, buf, (HANDLE)_get_osfhandle(fd));
     return 0;
 }
 

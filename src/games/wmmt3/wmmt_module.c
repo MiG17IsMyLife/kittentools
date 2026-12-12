@@ -4,30 +4,41 @@
 #include "../games.h"
 #include "../../graphics/gpuCompat.h"
 #include "../../devices/device.h"
-#include "../../devices/strpcb.h"
+#include "../../devices/v315.h"
 #include "../../devices/namcoJvio.h"
 #include "../../devices/namcoCardReader.h"
 #include "../../devices/serialLink.h"
 #include "../../config/config.h"
 #include "../../log/log.h"
 
+static void wmmt3_card_reader_settings(NamcoCardReaderSettings *settings)
+{
+    settings->cardDir = Wmmt3Config.card_dir;
+    settings->cardFile = Wmmt3Config.card_file;
+    settings->autoInsert = Wmmt3Config.card_auto_insert;
+    settings->speedEmulation = Wmmt3Config.card_speed_emulation;
+    settings->printFontFile = Wmmt3Config.print_font_file;
+    settings->printFontName = Wmmt3Config.print_font_name;
+    settings->printTemplate = Wmmt3Config.print_template;
+}
+
 static void wmmt3_init(void)
 {
     /* Without an argument main() runs as a development build. */
     SetKittenGuestArgument("1");
 
-    DeviceDescriptor strpcb = {
+    DeviceDescriptor v315 = {
         .fd = -1,
         .emulate = 1,
         .mountPoint = "/dev/ttyM1",
         .redirectPoint = "NUL",
         .type = DEVICE_TYPE_SERIAL1,
-        .name = "strpcb",
-        .init = strpcbInit,
-        .ioctl = strpcbIoctl,
-        .read = strpcbRead,
-        .write = strpcbWrite,
-        .close = strpcbClose,
+        .name = "V315",
+        .init = v315_init,
+        .ioctl = v315_ioctl,
+        .read = v315_read,
+        .write = v315_write,
+        .close = v315_close,
     };
 
     DeviceDescriptor jvio = {
@@ -75,9 +86,11 @@ static void wmmt3_init(void)
     if (wmmt3_card_reader_external())
         serialLinkConfigure(Wmmt3Config.card_reader_port, "Card reader");
 
+    namcoCardReaderSetSettingsSource(wmmt3_card_reader_settings);
+
     log_debug(plfBoot, "Initializing main...");
     InitDevices();
-    attachDevice(&strpcb);
+    attachDevice(&v315);
     attachDevice(&jvio);
     attachDevice(wmmt3_card_reader_external() ? &cardReaderLink : &cardReader);
 }

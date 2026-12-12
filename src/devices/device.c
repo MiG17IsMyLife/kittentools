@@ -34,11 +34,13 @@ int setDeviceFdByType(DeviceTypeNew type, int fd)
     return -1;    
 }
 
-DeviceDescriptor* getDeviceByPath(char *path)
+DeviceDescriptor* getDeviceByPath(const char *path)
 {
     for (int i = 0; i < deviceCount; i++) {
-        if (strcmp(deviceTable[i].mountPoint, path) == 0) {
-            return &deviceTable[i];
+        DeviceDescriptor *device = &deviceTable[i];
+        if (strcmp(device->mountPoint, path) == 0 ||
+            (device->alternateMountPoint && strcmp(device->alternateMountPoint, path) == 0)) {
+            return device;
         }
     }
     return NULL;    
@@ -46,6 +48,8 @@ DeviceDescriptor* getDeviceByPath(char *path)
 
 
 DeviceDescriptor* getDevice(int fd) {
+    if (fd < 0)
+        return NULL;
     for (int i = 0; i < deviceCount; i++) {
         if (deviceTable[i].fd == fd) {
             return &deviceTable[i];

@@ -23,6 +23,17 @@ static int g_ctype_initialized = 0;
 
 static void InitLinuxCtype(void);
 
+static int guest_popcount(uint32_t value)
+{
+    return __builtin_popcount(value);
+}
+
+/* Profiling entry points are inserted before the guest saves volatile registers. */
+static void __attribute__((naked)) guest_mcount(void)
+{
+    __asm__ volatile("ret");
+}
+
 void gccBridge_initBridges(void)
 {
     symbol_register("__ctype_b_loc", __ctype_b_loc, NULL);
@@ -36,6 +47,8 @@ void gccBridge_initBridges(void)
 
     symbol_register("__assert_fail", __assert_fail, NULL);
     symbol_register("__errno_location", __errno_location, NULL);
+    symbol_register("__popcountsi2", guest_popcount, NULL);
+    symbol_register("mcount", guest_mcount, NULL);
     symbol_register("__libc_freeres", __libc_freeres, NULL);
 
     symbol_register("tolower", tolower, NULL);

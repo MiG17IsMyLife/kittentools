@@ -115,6 +115,10 @@ GLXContext hook_GlxCreateContext(Display *dpy, XVisualInfo *vis, GLXContext shar
 void hook_GlxDestroyContext(Display *dpy, GLXContext ctx);
 void hook_GlxSwapBuffers(Display *dpy, GLXDrawable drawable);
 void *hook_GlxGetProcAddress(const char *procName);
+int hook_GlxGetVideoSync(unsigned *count);
+int hook_GlxWaitVideoSync(int divisor, int remainder, unsigned *count);
+/* Requires an initialized frame limiter. */
+void glx_use_limiter_video_sync(void);
 bool hook_GlxQueryVersion(Display *dpy, int *major, int *minor);
 const char *hook_GlxQueryExtensionsString(Display *dpy, int screen);
 const char *hook_GlxQueryServerString(Display *dpy, int screen, int name);
@@ -122,6 +126,10 @@ const char *hook_GlxGetClientString(Display *dpy, int name);
 Display *hook_GlxGetCurrentDisplay();
 GLXContext hook_GlxGetCurrentContext();
 GLXDrawable hook_GlxGetCurrentDrawable();
+void hook_GlxCopyContext(Display *dpy, GLXContext source, GLXContext destination, unsigned long mask);
+int hook_GlxQueryContext(Display *dpy, GLXContext context, int attribute, int *value);
+void hook_GlxWaitGL(void);
+void glx_init_context_sharing(void);
 
 bool hook_GlxMakeCurrent(Display *dpy, GLXDrawable drawable, GLXContext ctx);
 bool hook_GlxMakeContextCurrent(Display *dpy, GLXDrawable drawable, GLXDrawable read, GLXContext ctx);

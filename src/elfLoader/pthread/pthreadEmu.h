@@ -18,6 +18,10 @@ void PthreadEmu_Shutdown(void);
 int      pthreadEmu_pthreadCreate(void *thread, const void *attr,
                                   void *(*start_routine)(void *), void *arg);
 int      pthreadEmu_pthreadJoin(uint32_t thread, void **retval);
+struct linux_timespec;
+int      pthreadEmu_pthreadTimedjoin(uint32_t thread, void **retval, const struct linux_timespec *until);
+int      pthreadEmu_pthreadAttrSetaffinity(void *attr, size_t size, const uint8_t *cpuSet);
+int      pthreadEmu_pthreadTryjoin(uint32_t thread, void **retval);
 int      pthreadEmu_pthreadDetach(uint32_t thread);
 void     pthreadEmu_pthreadExit(void *retval);
 uint32_t pthreadEmu_pthreadSelf(void);
@@ -36,6 +40,10 @@ int      pthreadEmu_pthreadAttrSetdetachstate(void *attr, int detachstate);
 int      pthreadEmu_pthreadAttrGetdetachstate(const void *attr, int *detachstate);
 int      pthreadEmu_pthreadAttrSetstacksize(void *attr, size_t stacksize);
 int      pthreadEmu_pthreadAttrGetstacksize(const void *attr, size_t *stacksize);
+int      pthreadEmu_pthreadAttrSetstack(void *attr, void *address, size_t stacksize);
+int      pthreadEmu_pthreadAttrSetSchedparam(void *attr, const int *priority);
+int      pthreadEmu_pthreadAttrGetSchedparam(const void *attr, int *priority);
+int      pthreadEmu_pthreadAttrSetSchedpolicy(void *attr, int policy);
 
 /* -------------------------------------------------------- */
 /*  Mutex API                                               */
@@ -111,6 +119,7 @@ void    *pthreadEmu_pthreadGetSpecific(uint32_t key);
 /*  Scheduling API                                          */
 /* -------------------------------------------------------- */
 int      pthreadEmu_pthreadSetSchedparam(uint32_t thread, int policy, const void *param);
+int      pthreadEmu_pthreadSetAffinity(uint32_t thread, size_t size, const uint8_t *cpuSet);
 int      pthreadEmu_pthreadGetSchedparam(uint32_t thread, int *policy, void *param);
 int      pthreadEmu_schedYield(void);
 

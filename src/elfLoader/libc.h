@@ -1,5 +1,6 @@
 #pragma once
 
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdint.h>
 #include <stdbool.h>
@@ -47,3 +48,11 @@ void libc_set_system_handler(SystemCommandHandler handler);
 void libc_use_local_time_as_utc(bool on);
 
 int32_t libc_wall_clock_offset(void);
+
+/* The guest's wchar_t has 32 bits. Shared with the locale variants in libcExtra.c. */
+int hook_vfprintf(void *stream, const char *format, va_list args);
+struct linux_utimbuf;
+int hook_utime(const char *filename, const struct linux_utimbuf *times);
+int hook_wcscoll(const uint32_t *s1, const uint32_t *s2);
+size_t hook_wcsxfrm(uint32_t *dst, const uint32_t *src, size_t n);
+size_t hook_wcsftime(uint32_t *s, size_t maxsize, const uint32_t *format, const struct tm *timeptr);

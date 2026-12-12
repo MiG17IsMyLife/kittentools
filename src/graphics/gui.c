@@ -23,10 +23,19 @@ HDC g_WindowDC = NULL;
 
 int glutInitialized = 0;
 
+static bool useWindowThread;
+static const char *windowTitle = DEFAULT_WINDOW_TITLE;
+static INIT_ONCE graphicsInit = INIT_ONCE_STATIC_INIT;
+
 HDC fontHdc = NULL;
 HFONT font = NULL;
 
 void quitGraphics();
+
+void graphics_set_window_title(const char *title)
+{
+    windowTitle = title;
+}
 
 LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam)
 {
@@ -38,6 +47,11 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam)
                 return 0;
             break;
         case WM_CLOSE:
+            if (useWindowThread)
+            {
+                PostQuitMessage(0);
+                return 0;
+            }
             quitGraphics();
             return 0;
         
@@ -192,16 +206,34 @@ int choosePixelFormatFor(HDC hdc, const struct __GLXFBConfigRec *cfg)
     return 0;
 }
 
-void startGraphics()
+void graphics_use_window_thread(void)
 {
-    if (g_Window)
+    useWindowThread = true;
+}
+
+bool graphics_owns_window_position(HWND window)
+{
+    return useWindowThread && window == g_Window && !Config.display.fullscreen;
+}
+
+static void center_window_in_work_area(void)
+{
+    MONITORINFO monitor = {.cbSize = sizeof(monitor)};
+    HMONITOR display = MonitorFromWindow(g_Window, MONITOR_DEFAULTTONEAREST);
+    RECT window;
+    if (!GetMonitorInfo(display, &monitor) || !GetWindowRect(g_Window, &window))
         return;
 
-    DEVMODE dm;
-    ZeroMemory(&dm, sizeof(dm));
-    dm.dmSize = sizeof(dm);
-    EnumDisplaySettings(NULL, ENUM_CURRENT_SETTINGS, &dm);
-    
+    RECT area = monitor.rcWork;
+    LONG spareWidth = (area.right - area.left) - (window.right - window.left);
+    LONG spareHeight = (area.bottom - area.top) - (window.bottom - window.top);
+    LONG x = area.left + (spareWidth > 0 ? spareWidth / 2 : 0);
+    LONG y = area.top + (spareHeight > 0 ? spareHeight / 2 : 0);
+    SetWindowPos(g_Window, NULL, x, y, 0, 0, SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSIZE);
+}
+
+static void create_graphics_window(void)
+{
     WNDCLASS wc = {0};
     wc.style = CS_OWNDC;
     wc.lpfnWndProc = WindowProc;
@@ -225,7 +257,7 @@ void startGraphics()
     g_Window = CreateWindowEx(
         0,
         DEFAULT_WINDOW_TITLE,
-        DEFAULT_WINDOW_TITLE,
+        windowTitle,
         style,
         CW_USEDEFAULT, CW_USEDEFAULT,
         windowRect.right - windowRect.left,
@@ -243,6 +275,61 @@ void startGraphics()
         exit(EXIT_FAILURE);
     }
     
+}
+
+static void apply_fullscreen(UINT flags)
+{
+    DEVMODE mode = {.dmSize = sizeof(mode)};
+    if (Config.display.fullscreen && EnumDisplaySettings(NULL, ENUM_CURRENT_SETTINGS, &mode))
+    {
+        SetWindowLongPtr(g_Window, GWL_STYLE, WS_POPUP);
+        SetWindowPos(g_Window, HWND_TOP, 0, 0, mode.dmPelsWidth, mode.dmPelsHeight, flags);
+    }
+}
+
+static DWORD WINAPI graphics_window_main(void *ready)
+{
+    create_graphics_window();
+    if (Config.display.fullscreen)
+        apply_fullscreen(SWP_NOACTIVATE);
+    else
+        center_window_in_work_area();
+    SetEvent(ready);
+
+    MSG msg;
+    int result;
+    while ((result = GetMessage(&msg, NULL, 0, 0)) > 0)
+    {
+        TranslateMessage(&msg);
+        DispatchMessage(&msg);
+    }
+
+    /* Run the input shutdown handlers before Windows detaches DirectInput. */
+    exit(result == -1 ? EXIT_FAILURE : (int)msg.wParam);
+    return 0;
+}
+
+static void start_graphics(void)
+{
+    if (useWindowThread)
+    {
+        /* WMMT4 presents from another thread while its main thread waits for
+         * game work. Keep the HWND queue independent of both guest threads. */
+        HANDLE ready = CreateEvent(NULL, TRUE, FALSE, NULL);
+        HANDLE thread = ready ? CreateThread(NULL, 0, graphics_window_main, ready, 0, NULL) : NULL;
+        if (!thread || WaitForSingleObject(ready, INFINITE) != WAIT_OBJECT_0)
+        {
+            log_error(plfGUI, "Could not start the graphics window thread (%lu)", GetLastError());
+            exit(EXIT_FAILURE);
+        }
+        CloseHandle(thread);
+        CloseHandle(ready);
+    }
+    else
+    {
+        create_graphics_window();
+    }
+
     HDC hdc = GetDC(g_Window);
     
     // Honour the GLX framebuffer config the game requested (set by
@@ -282,6 +369,7 @@ void startGraphics()
         log_error(plfGUI, "Failed to initialize GLAD.\n");
         exit(EXIT_FAILURE);
     }
+    glx_init_context_sharing();
 
     {
         const char *vendor = (const char *)glGetString(GL_VENDOR);
@@ -295,15 +383,15 @@ void startGraphics()
     /* GL is ready: clamp MSAA samples to the hardware's GL_MAX_SAMPLES. */
     msPostGLInit();
 
-    if (Config.display.fullscreen)
-    {
-        SetWindowLongPtr(g_Window, GWL_STYLE, WS_POPUP);
-        SetWindowPos(g_Window, HWND_TOP, 0, 0, dm.dmPelsWidth, dm.dmPelsHeight, SWP_SHOWWINDOW);
-    }
+    if (!useWindowThread)
+        apply_fullscreen(SWP_SHOWWINDOW);
 
     g_WindowDC = GetDC(g_Window);
 
-    ShowWindow(g_Window, SW_SHOW);
+    if (useWindowThread)
+        ShowWindowAsync(g_Window, SW_SHOW);
+    else
+        ShowWindow(g_Window, SW_SHOW);
 
     hook_GlxSwapIntervalSGI(0);
     
@@ -315,15 +403,28 @@ void startGraphics()
     
 }
 
+static BOOL CALLBACK start_graphics_once(PINIT_ONCE once, void *parameter, void **context)
+{
+    start_graphics();
+    return TRUE;
+}
+
+void startGraphics(void)
+{
+    if (useWindowThread)
+        InitOnceExecuteOnce(&graphicsInit, start_graphics_once, NULL, NULL);
+    else if (!g_Window)
+        start_graphics();
+}
+
 void createWindow()
 {
-    if (!g_Window)
-        startGraphics();
+    startGraphics();
 }
 
 void ensureGraphicsContext(void)
 {
-    if (!g_GLContext)
+    if (useWindowThread || !g_GLContext)
         startGraphics();
 }
 

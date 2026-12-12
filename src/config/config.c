@@ -76,7 +76,7 @@ static void write_table(FILE *file, const ConfigTable *table, const void *values
             wanted = (item->group & groups) != 0;
             continue;
         }
-        if (!wanted) continue;
+        if (!wanted || item->renamed) continue;
 
         switch (item->type) {
             case CONFIG_ITEM_SECTION:
@@ -150,18 +150,31 @@ void config_write(unsigned groups, const ConfigSelection *own, size_t ownCount) 
 }
 
 /* inih handler: one "name = value" line of the file, given to the table's setting of that name. */
+typedef struct {
+    const ConfigTable *table;
+    unsigned groups;
+    bool renamed;
+} ConfigReader;
+
 static int handler(void *user, const char *section, const char *name, const char *value) {
-    const ConfigTable *table = (const ConfigTable *)user;
+    const ConfigReader *reader = user;
+    const ConfigTable *table = reader->table;
 
     char *end;
+    bool wanted = true;
 
     for (size_t i = 0; i < table->count; i++) {
         const ConfigItem *item = &table->items[i];
-        void *out = (char *)table->values + item->offset;
+        if (item->type == CONFIG_ITEM_GROUP) {
+            wanted = (reader->groups & item->group) != 0;
+            continue;
+        }
 
-        if (item->name == NULL || _stricmp(section, item->section) != 0 || _stricmp(name, item->name) != 0)
+        if (!wanted || item->renamed != reader->renamed || item->name == NULL ||
+            _stricmp(section, item->section) != 0 || _stricmp(name, item->name) != 0)
             continue;
 
+        void *out = (char *)table->values + item->offset;
         switch (item->type) {
             case CONFIG_ITEM_STR:
                 *(char **)out = _strdup(value);
@@ -170,27 +183,21 @@ static int handler(void *user, const char *section, const char *name, const char
                 *(bool *)out = strcmp(value, "true") == 0;
                 break;
             case CONFIG_ITEM_INT:
-                *(int *)out = strtol(value, &end, 10);
-                if (end == value || *end != '\0' || errno == ERANGE) *(int *)out = item->defaultInt;
+            case CONFIG_ITEM_HEX: {
+                errno = 0;
+                long number = strtol(value, &end, item->type == CONFIG_ITEM_HEX ? 16 : 10);
+                if (end != value && *end == '\0' && errno != ERANGE)
+                    *(int *)out = number;
+                else if (!item->renamed)
+                    *(int *)out = item->defaultInt;
                 break;
-            case CONFIG_ITEM_HEX:
-                *(int *)out = strtol(value, &end, 16);
-                if (end == value || *end != '\0' || errno == ERANGE) *(int *)out = item->defaultInt;
-                break;
+            }
             case CONFIG_ITEM_IPV4: {
                 unsigned char ip_a, ip_b, ip_c, ip_d;
                 if (sscanf(value, "%hhu.%hhu.%hhu.%hhu", &ip_a, &ip_b, &ip_c, &ip_d) == 4)
                     *(unsigned int *)out = (unsigned int)((ip_d << 24) | (ip_c << 16) | (ip_b << 8) | ip_a);
                 else
                     *(unsigned int *)out = item->defaultIpv4;
-                break;
-            }
-            case CONFIG_ITEM_RENAMED_STR:
-                *(char **)out = _strdup(value);
-                break;
-            case CONFIG_ITEM_RENAMED_INT: {
-                long renamed = strtol(value, &end, 10);
-                if (end != value && *end == '\0') *(int *)out = renamed;
                 break;
             }
             default:
@@ -202,8 +209,28 @@ static int handler(void *user, const char *section, const char *name, const char
     return 1;
 }
 
-void config_read_table(const ConfigTable *table) {
-    ini_parse(CONFIG_PATH, handler, (void *)table);
+static void read_game_table(const char *path, const ConfigTable *table)
+{
+    FILE *file = fopen(path, "r");
+    if (!file)
+        return;
+
+    /* The current spelling takes precedence regardless of where it is in the file. */
+    ConfigReader reader = {.table = table, .groups = ~0u, .renamed = true};
+    ini_parse_file(file, handler, &reader);
+    rewind(file);
+    reader.renamed = false;
+    int result = ini_parse_file(file, handler, &reader);
+    fclose(file);
+    if (result)
+        log_warn(plfBoot, "Settings in %s could not be fully parsed", path);
+}
+
+void config_read_table(const ConfigTable *table, const char *legacyPath)
+{
+    if (legacyPath)
+        read_game_table(legacyPath, table);
+    read_game_table(CONFIG_PATH, table);
 }
 
 static int parseSubnetConfig() {
@@ -306,7 +333,8 @@ bool isServerBox() {
 const unsigned int RES_W[8] = {640, 800, 1024, 1280, 800, 1024, 1280, 1360};
 const unsigned int RES_H[8] = {480, 480, 768, 768, 600, 600, 1024, 768};
 void load_config() {
-    if (ini_parse(CONFIG_PATH, handler, (void *)&g_table) < 0)
+    ConfigReader reader = {.table = &g_table, .groups = ~0u};
+    if (ini_parse(CONFIG_PATH, handler, &reader) < 0)
     {
         MessageBox(
             NULL,
@@ -327,6 +355,11 @@ void load_config() {
         Config.network.enable = false;
     }
 
+    config_apply_display_resolution();
+}
+
+void config_apply_display_resolution(void)
+{
     if (Config.display.dipsw)
     {
         Config.display.width = RES_W[(Config.sysconf.dipsw >> 3) & 0b111];

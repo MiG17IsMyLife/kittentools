@@ -4,7 +4,7 @@
 #include "wmmt3Kickback.h"
 #include "wmmt3Ffb.h"
 #include "wmmt3Input.h"
-#include "../../devices/strpcb.h"
+#include "../../devices/v315.h"
 #include "../../elfLoader/symbol.h"
 #include "../../log/log.h"
 
@@ -15,7 +15,7 @@ static KickbackCall next_onPower, next_offPower, next_waitOnPower, next_waitOffP
 static int hook_onPower(void *self)
 {
     int result = next_onPower(self);
-    strpcb_report_motor_power(true);
+    v315_report_motor_power(true);
     wmmt3_ffb_motor(true);
     return result;
 }
@@ -23,7 +23,7 @@ static int hook_onPower(void *self)
 static int hook_offPower(void *self)
 {
     int result = next_offPower(self);
-    strpcb_report_motor_power(false);
+    v315_report_motor_power(false);
     wmmt3_ffb_motor(false);
     return result;
 }
@@ -31,20 +31,20 @@ static int hook_offPower(void *self)
 /* Queued before the wait reads it. */
 static int hook_waitOnPower(void *self)
 {
-    strpcb_report_motor_power(true);
+    v315_report_motor_power(true);
     return next_waitOnPower(self);
 }
 
 static int hook_waitOffPower(void *self)
 {
-    strpcb_report_motor_power(false);
+    v315_report_motor_power(false);
     return next_waitOffPower(self);
 }
 
 static int hook_requestSelfCheck(void *self)
 {
     int result = next_requestSelfCheck(self);
-    strpcb_report_self_check();
+    v315_report_self_check();
     return result;
 }
 
@@ -67,13 +67,13 @@ void wmmt3_install_kickback_hooks(void)
     installed += hook("_ZN10clKickback12waitOffPowerEv", hook_waitOffPower, (void **)&next_waitOffPower);
     installed += hook("_ZN10clKickback16requestSelfCheckEv", hook_requestSelfCheck, (void **)&next_requestSelfCheck);
 
-    strpcb_set_position_source(wmmt3_input_wheel_position);
+    v315_set_position_source(wmmt3_input_wheel_position);
 
     void *instance = get_native_symbol_ptr("_ZN10clKickback11sm_instanceE");
     if (instance)
-        strpcb_set_instance((void *const *)instance);
+        v315_set_instance((void *const *)instance);
     else
-        log_warn(plfWmmt3, "clKickback::sm_instance not found; STRPCB cannot see the self check bit");
+        log_warn(plfWmmt3, "V315: self check bit unavailable because clKickback::sm_instance was not found");
 
-    log_info(plfWmmt3, "STRPCB: %d clKickback hooks installed", installed);
+    log_info(plfWmmt3, "V315: %d clKickback hooks installed", installed);
 }

@@ -14,6 +14,8 @@ void symres_register_variable_symbol(const char *name, void *symbolPtr);
 void *get_variable_symbol_ptr(const char *name);
 void symres_register_library(const char *linuxName, const char *windowsName);
 void *symres_resolve_symbol(const char *symbolName);
+/* How many symbols were not found since the last call; each got a stub that stops the game when called. */
+unsigned symres_take_unresolved_count(void);
 void *symres_resolve_symbol_in_shared_libs(const char *symbolName);
 void *symres_get_vtable(const char *className);
 void symres_load_needed_library(const char *linuxName);

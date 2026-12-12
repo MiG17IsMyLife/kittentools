@@ -7,6 +7,8 @@
 
 #define MAX_FD_SIZE 1024
 #define LINUX_NFDBITS (8 * sizeof(unsigned long))
+#define GUEST_FIONREAD 0x541b
+#define GUEST_FIONBIO 0x5421
 
 struct linux_hostent {
     char* h_name;
@@ -26,8 +28,12 @@ struct fd_map_entry {
     SOCKET real_socket;
     int is_socket;
     HANDLE file_handle;
-    int optname[16];
-    int optname_count;
 };
 
 void networkBridge_initBridges(void);
+SOCKET guest_socket_handle(int fd);
+int guest_network_hardware_address(void *request);
+int guest_socket_ioctl(SOCKET socket, unsigned long request, void *argument);
+/* recv and send on a guest socket descriptor, with Linux errno. */
+int hook_recv(int fd, char *buf, int len, int flags);
+int hook_send(int fd, const char *buf, int len, int flags);

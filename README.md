@@ -84,7 +84,7 @@ The card reader is built in by default. To use one outside KittenTools instead, 
 - `COM3` (any COM port): a cabinet card reader on a serial line, for example through a USB-RS232 adapter. The port runs at the speed and parity the game sets (38400, even). The reader's own power and wiring are outside KittenTools.
 - `\\.\pipe\<name>`: a card reader emulator running on this PC that creates that named pipe. Start it before or after the game; KittenTools connects when the game opens the reader and reconnects if the pipe breaks.
 
-While nothing answers on that port or pipe, the game sees a reader that does not respond. With an external reader the card files, the insert key and the print images of the built-in reader are not used.
+While nothing answers on that port or pipe, the game sees a reader that does not respond. With an external reader the card files, the bindings that insert the card and the print images of the built-in reader are not used.
 
 The buttons of an H-pattern shifter are `dinput_gear1` to `dinput_gear6` in that section. They were `gear1` to `gear6` in `[dinput]`, also needing `[io3] mode = 2`; a file from then is still read, and is written back with the new names.
 

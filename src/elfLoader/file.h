@@ -125,28 +125,6 @@ struct linux_stat_ver3
     uint32_t __unused5;
 };
 
-struct linux_stat64_safe
-{
-    uint64_t st_dev;
-    uint8_t __pad0[4];
-    uint32_t __st_ino;
-    uint32_t st_mode;
-    uint32_t st_nlink;
-    uint32_t st_uid;
-    uint32_t st_gid;
-    uint64_t st_rdev;
-    uint8_t __pad3[4];
-    int64_t st_size;
-    uint32_t st_blksize;
-    uint64_t st_blocks;
-    uint32_t st_atime;
-    uint32_t st_atime_nsec;
-    uint32_t st_mtime;
-    uint32_t st_mtime_nsec;
-    uint32_t st_ctime;
-    uint32_t st_ctime_nsec;
-    uint64_t st_ino;
-};
 #pragma pack(pop)
 
 

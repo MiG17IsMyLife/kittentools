@@ -140,6 +140,7 @@ typedef struct PthreadThreadInternal {
 typedef struct PthreadAttrInternal {
     int     detach_state;
     size_t  stack_size;
+    void   *stack_address;
     int     sched_policy;
     int     sched_priority;
 } PthreadAttrInternal;

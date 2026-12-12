@@ -15,6 +15,7 @@
 #include "../collections.h"
 
 #include <windows.h>
+#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
@@ -172,27 +173,19 @@ int emuSemTrywait(void* sem) {
 }
 
 int emuSemTimedwait(void* sem, const struct timespec* abs_timeout) {
-    if (!sem) return -1;
-
-    SemaphoreInternal* s = FindSem(sem);
-    if (!s) return -1;
-
-    DWORD timeout_ms = INFINITE;
-    if (abs_timeout) {
-        timeout_ms = TimespecToMilliseconds(abs_timeout);
+    SemaphoreInternal* s = sem ? FindSem(sem) : NULL;
+    if (!s || !abs_timeout || abs_timeout->tv_nsec < 0 || abs_timeout->tv_nsec >= 1000000000L) {
+        errno = LINUX_EINVAL;
+        return -1;
     }
 
-    DWORD result = WaitForSingleObject(s->handle, timeout_ms);
+    DWORD result = WaitForSingleObject(s->handle, TimespecToMilliseconds(abs_timeout));
     if (result == WAIT_OBJECT_0) {
         InterlockedDecrement(&s->value);
         return 0;
     }
 
-    if (result == WAIT_TIMEOUT) {
-        // ETIMEDOUT
-        return -1;
-    }
-
+    errno = result == WAIT_TIMEOUT ? LINUX_ETIMEDOUT : LINUX_EINVAL;
     return -1;
 }
 

@@ -7,6 +7,12 @@
 int    hook_finite(double x)   { return isfinite(x) ? 1 : 0; }
 int    hook_finitef(float x)   { return isfinite(x) ? 1 : 0; }
 
+static void hook_sincosf(float angle, float *sine, float *cosine)
+{
+    *sine = sinf(angle);
+    *cosine = cosf(angle);
+}
+
 void mathBridge_initBridges(void)
 {
     symbol_register("atan", atan, NULL);
@@ -25,6 +31,7 @@ void mathBridge_initBridges(void)
     symbol_register("sin", sin, NULL);
     symbol_register("sinh", sinh, NULL);
     symbol_register("sinf", sinf, NULL);
+    symbol_register("sincosf", hook_sincosf, NULL);
     symbol_register("sinhf", sinhf, NULL);
     symbol_register("acos", acos, NULL);
     symbol_register("acosf", acosf, NULL);
@@ -50,4 +57,6 @@ void mathBridge_initBridges(void)
     symbol_register("finite", hook_finite, NULL);
     symbol_register("frexp", frexp, NULL);
     symbol_register("frexpf", frexpf, NULL);
+    symbol_register("frexpl", frexpl, NULL);
+    symbol_register("ceil", ceil, NULL);
 }

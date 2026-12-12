@@ -12,6 +12,7 @@
 
 #include "pthreadEmu.h"
 #include "pthreadInternal.h"
+#include "../libc.h"
 #include <process.h>
 #include <stdlib.h>
 
@@ -53,7 +54,41 @@ typedef struct ThreadStartContext {
     void* arg;
     uint32_t linux_tid;
     PthreadThreadInternal* thread_info;
+    void *stack_address;
+    size_t stack_size;
 }ThreadStartContext;
+
+/* SysV i386 code expects ESP to be 16-byte aligned before the call, even
+ * when the thread uses the Win32 stack. */
+static void *__attribute__((naked, noinline))
+call_on_guest_stack(void *address, size_t size, void *(*routine)(void *), void *arg)
+{
+    __asm__ volatile(
+        "pushl %ebp\n"
+        "movl %esp, %ebp\n"
+        "pushl %fs:0x04\n"
+        "pushl %fs:0x08\n"
+        "movl 8(%ebp), %edx\n"
+        "testl %edx, %edx\n"
+        "jz 1f\n"
+        "movl 12(%ebp), %eax\n"
+        "addl %edx, %eax\n"
+        "andl $-16, %eax\n"
+        "movl %edx, %fs:0x08\n"
+        "movl %eax, %fs:0x04\n"
+        "movl %eax, %esp\n"
+        "1:\n"
+        "andl $-16, %esp\n"
+        "subl $16, %esp\n"
+        "movl 20(%ebp), %eax\n"
+        "movl %eax, (%esp)\n"
+        "call *16(%ebp)\n"
+        "leal -8(%ebp), %esp\n"
+        "popl %fs:0x08\n"
+        "popl %fs:0x04\n"
+        "leave\n"
+        "ret\n");
+}
 
 static unsigned __stdcall ThreadEntryPoint(void* param) {
     ThreadStartContext* ctx = (ThreadStartContext*)param;
@@ -61,6 +96,8 @@ static unsigned __stdcall ThreadEntryPoint(void* param) {
     void* (*start_routine)(void*) = ctx->start_routine;
     void* arg = ctx->arg;
     PthreadThreadInternal* thread_info = ctx->thread_info;
+    void *stack_address = ctx->stack_address;
+    size_t stack_size = ctx->stack_size;
 
     free(ctx);  // Free context
 
@@ -68,7 +105,7 @@ static unsigned __stdcall ThreadEntryPoint(void* param) {
     SetupCancelState();
 
     // Call the actual thread function
-    void* retval = start_routine(arg);
+    void *retval = call_on_guest_stack(stack_address, stack_size, start_routine, arg);
 
     // Store return value
     if (thread_info) {
@@ -152,6 +189,43 @@ int pthreadEmu_pthreadAttrGetstacksize(const void* attr, size_t* stacksize) {
     return 0;
 }
 
+int pthreadEmu_pthreadAttrSetstack(void *attr, void *address, size_t stacksize)
+{
+    PthreadAttrInternal *value = attr ? *(PthreadAttrInternal **)attr : NULL;
+    if (!value || !address || stacksize < 16384 || stacksize > UINTPTR_MAX - (uintptr_t)address)
+        return LINUX_EINVAL;
+    value->stack_address = address;
+    value->stack_size = stacksize;
+    return 0;
+}
+
+int pthreadEmu_pthreadAttrSetSchedparam(void *attr, const int *priority)
+{
+    PthreadAttrInternal *value = attr ? *(PthreadAttrInternal **)attr : NULL;
+    if (!value || !priority || *priority < 0 || *priority > 99)
+        return LINUX_EINVAL;
+    value->sched_priority = *priority;
+    return 0;
+}
+
+int pthreadEmu_pthreadAttrGetSchedparam(const void *attr, int *priority)
+{
+    const PthreadAttrInternal *value = attr ? *(PthreadAttrInternal *const *)attr : NULL;
+    if (!value || !priority)
+        return LINUX_EINVAL;
+    *priority = value->sched_priority;
+    return 0;
+}
+
+int pthreadEmu_pthreadAttrSetSchedpolicy(void *attr, int policy)
+{
+    PthreadAttrInternal *value = attr ? *(PthreadAttrInternal **)attr : NULL;
+    if (!value || policy < 0 || policy > 2)
+        return LINUX_EINVAL;
+    value->sched_policy = policy;
+    return 0;
+}
+
 // ============================================================
 // Thread Functions
 // ============================================================
@@ -169,6 +243,11 @@ int pthreadEmu_pthreadCreate(void* thread, const void* attr,
 
     // Setup context
     ThreadStartContext* ctx = (ThreadStartContext *)calloc(1, sizeof(ThreadStartContext));
+    if (!ctx)
+    {
+        pthreadMapper_DestroyThread(linux_tid);
+        return LINUX_ENOMEM;
+    }
     ctx->start_routine = start_routine;
     ctx->arg = arg;
     ctx->linux_tid = linux_tid;
@@ -186,6 +265,8 @@ int pthreadEmu_pthreadCreate(void* thread, const void* attr,
         if (a) {
             stack_size = a->stack_size;
             detach_state = a->detach_state;
+            ctx->stack_address = a->stack_address;
+            ctx->stack_size = a->stack_size;
         }
     }
 
@@ -202,7 +283,7 @@ int pthreadEmu_pthreadCreate(void* thread, const void* attr,
         (unsigned)stack_size,    // Stack size
         ThreadEntryPoint,        // Entry point
         ctx,                     // Argument
-        0,                       // Creation flags
+        CREATE_SUSPENDED,       // Publish the thread's handle before it can run
         &thread_id               // Thread ID
     );
 
@@ -220,11 +301,13 @@ int pthreadEmu_pthreadCreate(void* thread, const void* attr,
 
     // Return Linux thread ID to caller
     *(uint32_t*)thread = linux_tid;
+    ResumeThread(handle);
 
     return 0;
 }
 
-int pthreadEmu_pthreadJoin(uint32_t thread, void** retval) {
+static int join_thread(uint32_t thread, void **retval, DWORD timeout)
+{
     PthreadThreadInternal* thread_info = pthreadMapper_FindThread(thread);
     if (!thread_info) {
         return LINUX_ESRCH;
@@ -240,7 +323,9 @@ int pthreadEmu_pthreadJoin(uint32_t thread, void** retval) {
     }
 
     // Wait for thread to exit
-    DWORD result = WaitForSingleObject(thread_info->handle, INFINITE);
+    DWORD result = WaitForSingleObject(thread_info->handle, timeout);
+    if (result == WAIT_TIMEOUT)
+        return LINUX_EBUSY;
     if (result != WAIT_OBJECT_0) {
         return LINUX_EINVAL;
     }
@@ -253,6 +338,46 @@ int pthreadEmu_pthreadJoin(uint32_t thread, void** retval) {
     // Cleanup
     pthreadMapper_DestroyThread(thread);
 
+    return 0;
+}
+
+int pthreadEmu_pthreadJoin(uint32_t thread, void **retval)
+{
+    return join_thread(thread, retval, INFINITE);
+}
+
+int pthreadEmu_pthreadTryjoin(uint32_t thread, void **retval)
+{
+    return join_thread(thread, retval, 0);
+}
+
+/* Waits until a time of the guest's clock (CLOCK_REALTIME). */
+int pthreadEmu_pthreadTimedjoin(uint32_t thread, void **retval, const struct linux_timespec *until)
+{
+    if (!until || until->tv_nsec < 0 || until->tv_nsec >= 1000000000)
+        return LINUX_EINVAL;
+
+    FILETIME fileTime;
+    GetSystemTimeAsFileTime(&fileTime);
+    /* 100 ns since 1601, to milliseconds since 1970, on the guest's clock. */
+    int64_t now = (int64_t)((((uint64_t)fileTime.dwHighDateTime << 32) | fileTime.dwLowDateTime) / 10000)
+                  - INT64_C(11644473600000) + (int64_t)libc_wall_clock_offset() * 1000;
+    int64_t wait = (int64_t)until->tv_sec * 1000 + until->tv_nsec / 1000000 - now;
+    if (wait < 0)
+        wait = 0;
+    if (wait >= INFINITE)
+        wait = INFINITE - 1;
+
+    int result = join_thread(thread, retval, (DWORD)wait);
+    return result == LINUX_EBUSY ? LINUX_ETIMEDOUT : result;
+}
+
+/* Accepted, and not applied: a thread made with this attribute runs on any processor.
+ * pthread_setaffinity_np on the running thread is applied. */
+int pthreadEmu_pthreadAttrSetaffinity(void *attr, size_t size, const uint8_t *cpuSet)
+{
+    if (!attr || !cpuSet || !size)
+        return LINUX_EINVAL;
     return 0;
 }
 
@@ -390,6 +515,29 @@ int pthreadEmu_pthreadGetSchedparam(uint32_t thread, int* policy, void* param) {
     }
 
     return 0;
+}
+
+int pthreadEmu_pthreadSetAffinity(uint32_t thread, size_t size, const uint8_t *cpuSet)
+{
+    if (!cpuSet || !size)
+        return LINUX_EINVAL;
+
+    DWORD_PTR mask = 0;
+    for (size_t i = 0; i < size; ++i) {
+        if (i < sizeof(mask))
+            mask |= (DWORD_PTR)cpuSet[i] << (8 * i);
+        else if (cpuSet[i])
+            return LINUX_EINVAL;
+    }
+    if (!mask)
+        return LINUX_EINVAL;
+
+    PthreadThreadInternal *info = pthreadMapper_FindThread(thread);
+    if (!info || !info->handle || info->exited)
+        return LINUX_ESRCH;
+    if (SetThreadAffinityMask(info->handle, mask))
+        return 0;
+    return GetLastError() == ERROR_ACCESS_DENIED ? LINUX_EPERM : LINUX_EINVAL;
 }
 
 int pthreadEmu_schedYield(void) {

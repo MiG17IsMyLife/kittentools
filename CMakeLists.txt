@@ -101,9 +101,6 @@ enable_language(RC)
 file(GLOB SRC_FILES
     src/init.c
     src/main.c
-    src/games/*.c
-    src/games/idas/*.c
-    src/games/wmmt3/*.c
     src/cmd.c
     src/audio/*.c
     src/audio/openal/*.c
@@ -118,9 +115,48 @@ file(GLOB SRC_FILES
     src/elfLoader/pthread/*.c
     subprojects/glad/src/gl.c
 )
+# Every game, whatever its folder: a new game needs no line here.
+file(GLOB_RECURSE GAME_SRC_FILES CONFIGURE_DEPENDS "${PROJECT_SOURCE_DIR}/src/games/*.c")
 
 # Executable target
-add_executable(${PROJECT_NAME} ${SRC_FILES})
+add_executable(${PROJECT_NAME} ${SRC_FILES} ${GAME_SRC_FILES})
+
+set(KITTEN_ES1_LIB_DIR "" CACHE PATH "Directory containing the six System ES1 guest ELF libraries to embed")
+if(KITTEN_ES1_LIB_DIR)
+    set(ES1_GUEST_LIBRARIES
+        libcrypto.so.0.9.8
+        libcurl.so.4
+        libprotobuf.so.7
+        libssl.so.0.9.8
+        libstdc++.so.6
+        libz.so.1
+    )
+    set(ES1_RESOURCE_CONTENT "")
+    set(ES1_RESOURCE_INPUTS "")
+    set(ES1_RESOURCE_NAMES "")
+    set(resource_id 100)
+    foreach(soname IN LISTS ES1_GUEST_LIBRARIES)
+        set(library "${KITTEN_ES1_LIB_DIR}/${soname}")
+        if(NOT EXISTS "${library}")
+            message(FATAL_ERROR "Missing System ES1 guest library: ${library}")
+        endif()
+        file(READ "${library}" header LIMIT 20 HEX)
+        if(NOT header MATCHES "^7f454c460101[0-9a-f]+03000300$")
+            message(FATAL_ERROR "Expected a 32-bit x86 ELF shared library: ${library}")
+        endif()
+        math(EXPR resource_id "${resource_id} + 1")
+        string(APPEND ES1_RESOURCE_CONTENT "${resource_id} RCDATA \"${library}\"\n")
+        string(APPEND ES1_RESOURCE_NAMES "    {\"${soname}\", ${resource_id}},\n")
+        list(APPEND ES1_RESOURCE_INPUTS "${library}")
+    endforeach()
+
+    set(ES1_RESOURCE_FILE "${CMAKE_CURRENT_BINARY_DIR}/es1GuestLibraries.rc")
+    file(GENERATE OUTPUT "${ES1_RESOURCE_FILE}" CONTENT "${ES1_RESOURCE_CONTENT}")
+    file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/es1GuestLibraries.inc" CONTENT "${ES1_RESOURCE_NAMES}")
+    set_source_files_properties("${ES1_RESOURCE_FILE}" PROPERTIES OBJECT_DEPENDS "${ES1_RESOURCE_INPUTS}")
+    target_compile_definitions(${PROJECT_NAME} PRIVATE KITTEN_EMBED_ES1_LIBS)
+    target_sources(${PROJECT_NAME} PRIVATE "${ES1_RESOURCE_FILE}")
+endif()
 
 add_dependencies(${PROJECT_NAME} version_git)
 add_dependencies(${PROJECT_NAME} gen_glhooks)
@@ -166,4 +202,4 @@ endif()
 target_link_directories(${PROJECT_NAME} PRIVATE "libs")
 
 # Link dependencies
-target_link_libraries(${PROJECT_NAME} minhook -static-libgcc -static-libstdc++ xaudio2_9 xapofx gdi32 winmm ole32 ws2_32 opengl32 glu32 pthread psapi xinput dinput8 dxgi dxguid inih iphlpapi mfplat mf mfreadwrite propsys uuid intl iconv dbghelp imm32 gdiplus)
+target_link_libraries(${PROJECT_NAME} minhook -static-libgcc -static-libstdc++ xaudio2_9 xapofx gdi32 winmm ole32 ws2_32 opengl32 glu32 pthread psapi xinput dinput8 dxgi dxguid inih iphlpapi mfplat mf mfreadwrite propsys uuid -Wl,-Bstatic intl iconv -Wl,-Bdynamic dbghelp imm32 gdiplus dwmapi crypt32)

@@ -8,7 +8,7 @@
 #include <stdint.h>
 #include <string.h>
 
-#include "strpcb.h"
+#include "v315.h"
 #include "../log/log.h"
 
 #define FRAME_LENGTH 10
@@ -32,7 +32,7 @@ static uint8_t g_volunteered[6];
 static size_t g_volunteeredLength;
 
 static uint8_t *const *g_kickback; /* &clKickback::sm_instance */
-static StrpcbFrameSink g_frameSink;
+static V315FrameSink g_frameSink;
 static bool g_motorRunning;
 static unsigned long g_frames;
 
@@ -51,7 +51,7 @@ static void unlock(void)
     LeaveCriticalSection(&g_lock);
 }
 
-static StrpcbPositionSource g_position;
+static V315PositionSource g_position;
 
 static bool position_requested(void)
 {
@@ -91,7 +91,7 @@ static void consume_frames(void)
             return;
 
         if (g_frames++ == 0)
-            log_debug(plfFFB, "STRPCB: first frame from the game");
+            log_debug(plfFFB, "V315: first frame from the game");
         if (g_frameSink)
             g_frameSink(g_command);
         memmove(g_command, g_command + FRAME_LENGTH, g_commandLength - FRAME_LENGTH);
@@ -111,28 +111,28 @@ static void consume_frames(void)
     }
 }
 
-void strpcb_set_position_source(StrpcbPositionSource source)
+void v315_set_position_source(V315PositionSource source)
 {
     lock();
     g_position = source;
     unlock();
 }
 
-void strpcb_set_frame_sink(StrpcbFrameSink sink)
+void v315_set_frame_sink(V315FrameSink sink)
 {
     lock();
     g_frameSink = sink;
     unlock();
 }
 
-void strpcb_set_instance(void *const *instance)
+void v315_set_instance(void *const *instance)
 {
     lock();
     g_kickback = (uint8_t *const *)instance;
     unlock();
 }
 
-void strpcb_report_motor_power(bool running)
+void v315_report_motor_power(bool running)
 {
     lock();
     bool changed = g_motorRunning != running;
@@ -143,10 +143,10 @@ void strpcb_report_motor_power(bool running)
     unlock();
 
     if (changed)
-        log_debug(plfFFB, "STRPCB: motor %s", running ? "running (C01)" : "stopped (C06)");
+        log_debug(plfFFB, "V315: motor %s", running ? "running (C01)" : "stopped (C06)");
 }
 
-void strpcb_report_self_check(void)
+void v315_report_self_check(void)
 {
     lock();
     memcpy(g_volunteered, REPLY_HEALTHY, 3);
@@ -155,7 +155,7 @@ void strpcb_report_self_check(void)
     int state = board_state();
     unlock();
 
-    log_debug(plfFFB, "STRPCB: self check requested, answering E00 then C06 (state %d)", state);
+    log_debug(plfFFB, "V315: self check requested, answering E00 then C06 (state %d)", state);
 }
 
 static int bytes_available(void)
@@ -165,9 +165,9 @@ static int bytes_available(void)
     return (int)g_ackLength;
 }
 
-int strpcbInit(void)
+int v315_init(void)
 {
-    log_info(plfFFB, "STRPCB: board attached on /dev/ttyM1");
+    log_info(plfFFB, "V315: board attached on /dev/ttyM1");
     lock();
     g_commandLength = 0;
     g_ackLength = 0;
@@ -176,11 +176,11 @@ int strpcbInit(void)
     return 0;
 }
 
-ssize_t strpcbRead(int fd, void *buf, size_t count)
+ssize_t v315_read(int fd, void *buf, size_t count)
 {
     static unsigned long reads;
     if (reads++ == 0)
-        log_debug(plfFFB, "STRPCB: first read from the game (fd %d)", fd);
+        log_debug(plfFFB, "V315: first read from the game (fd %d)", fd);
     lock();
 
     /* The game decodes exactly three bytes per read. */
@@ -216,7 +216,7 @@ ssize_t strpcbRead(int fd, void *buf, size_t count)
     return (ssize_t)taken;
 }
 
-ssize_t strpcbWrite(int fd, const void *buf, size_t count)
+ssize_t v315_write(int fd, const void *buf, size_t count)
 {
     (void)fd;
     lock();
@@ -234,7 +234,7 @@ ssize_t strpcbWrite(int fd, const void *buf, size_t count)
     return (ssize_t)count;
 }
 
-int strpcbIoctl(int fd, unsigned long request, void *data)
+int v315_ioctl(int fd, unsigned long request, void *data)
 {
     (void)fd;
     if (request == LINUX_FIONREAD && data)
@@ -246,11 +246,11 @@ int strpcbIoctl(int fd, unsigned long request, void *data)
     return 0;
 }
 
-int strpcbClose(int fd)
+int v315_close(int fd)
 {
     (void)fd;
     lock();
-    log_debug(plfFFB, "STRPCB: port closed (state %d)", board_state());
+    log_debug(plfFFB, "V315: port closed (state %d)", board_state());
     g_commandLength = 0;
     g_ackLength = 0;
     g_volunteeredLength = 0;

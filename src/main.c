@@ -11,18 +11,22 @@
 #include "elfLoader/gcc.h"
 #include "elfLoader/ipc.h"
 #include "elfLoader/elfLoader.h"
+#include "elfLoader/elfTls.h"
+#include "elfLoader/linuxEvents.h"
 #include "elfLoader/file.h"
 #include "elfLoader/libc.h"
 #include "elfLoader/graphics.h"
 #include "elfLoader/pthread.h"
 #include "elfLoader/termios.h"
 #include "elfLoader/network.h"
+#include "elfLoader/linuxErrno.h"
 #include "elfLoader/math.h"
 #include "elfLoader/libcExtra.h"
 #include "elfLoader/symbol.h"
 #include "elfLoader/pthread/pthreadEmu.h"
 #include "log/log.h"
 #include "config/config.h"
+#include "graphics/glTrace.h"
 #include "graphics/gpuVendor.h"
 #include "graphics/internalRes.h"
 #include "graphics/msaa.h"
@@ -161,10 +165,32 @@ static const char *exceptionName(DWORD code)
     }
 }
 
+/* After the stack trace: what the access violation touched, and the GL trace
+ * when it is on. */
+static void appendCrashDetails(const EXCEPTION_RECORD *record)
+{
+    FILE *crashLog = fopen("crash_stacktrace.log", "a");
+    if (!crashLog)
+        return;
+    if (record->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && record->NumberParameters >= 2)
+    {
+        static const char *const access[] = {"read of", "write to", "access to"};
+        ULONG_PTR kind = record->ExceptionInformation[0];
+        const char *what = kind == 8 ? "execution of" : access[kind < 2 ? kind : 2];
+        fprintf(crashLog, "  Access violation: %s address 0x%08lx\n\n", what,
+                (unsigned long)record->ExceptionInformation[1]);
+    }
+    glTrace_write(crashLog);
+    fclose(crashLog);
+}
+
 LONG CALLBACK myVectoredHandler(PEXCEPTION_POINTERS ExceptionInfo)
 {
     DWORD exceptionCode = ExceptionInfo->ExceptionRecord->ExceptionCode;
     PCONTEXT ctx = ExceptionInfo->ContextRecord;
+
+    if (exceptionCode == EXCEPTION_ACCESS_VIOLATION && elf_tls_handle_local_exec(ctx))
+        return EXCEPTION_CONTINUE_EXECUTION;
 
     if (exceptionCode == EXCEPTION_ACCESS_VIOLATION || exceptionCode == EXCEPTION_PRIV_INSTRUCTION) {
         uint8_t *pint = (uint8_t *)ctx->Eip;
@@ -193,6 +219,7 @@ LONG CALLBACK myVectoredHandler(PEXCEPTION_POINTERS ExceptionInfo)
         frame = (uint32_t *)frame[0];
     }
     printStackTrace(ctx);
+    appendCrashDetails(ExceptionInfo->ExceptionRecord);
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
@@ -210,6 +237,9 @@ void initBridges()
     segaapiBridge_initBridges();
     mathBridge_initBridges();
     libcExtraBridge_initBridges();
+    linux_errno_init();
+    elf_tls_init_bridges();
+    linux_events_init();
 }
 
 int main(int argc, char *argv[], char *envp[])

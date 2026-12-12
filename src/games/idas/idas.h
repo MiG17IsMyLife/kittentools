@@ -1,7 +1,7 @@
 #include <windows.h>
 #include <stdlib.h>
 #include <stdint.h>
-#include "../patchlib.h"
+#include "../../utils/patchlib.h"
 #include "../config/config.h"
 
 /* Initial D CRC*/

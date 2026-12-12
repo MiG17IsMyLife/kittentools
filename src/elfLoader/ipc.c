@@ -23,6 +23,7 @@ void ipcBridge_initBridges(void)
     symbol_register("shmat", hook_shmat, NULL);
     symbol_register("shmctl", hook_shhmctl, NULL);
     symbol_register("shmdt", hook_ret_zero, NULL);
+    linux_mqueue_init();
 }
 
 int hook_Shmget(int key, size_t size, int shmflg)
