@@ -1,6 +1,8 @@
 #include <glad/gl.h>
 #include <windows.h>
 #include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
 
 #include "config/config.h"
 #include "graphics/gui.h"
@@ -135,7 +137,7 @@ static void scale_picture(void)
     g_copied = false;
     HGLRC context = wglGetCurrentContext();
     int width, height;
-    if (!context || !client_size(&width, &height))
+    if (!context || !client_size(&width, &height) || width < g_gameWidth || height < g_gameHeight)
         return;
 
     SavedState saved;
@@ -177,31 +179,109 @@ static void put_picture_back(void)
     restore_state(&saved);
 }
 
+/* KITTEN_DUMP_FRAME=<n> */
+static int g_dumpEvery;
+
+static void dump_picture(void)
+{
+    static unsigned presented;
+    if (++presented % (unsigned)g_dumpEvery != 0 || !wglGetCurrentContext())
+        return;
+    size_t rowBytes = ((size_t)g_gameWidth * 3 + 3) & ~(size_t)3;
+    unsigned char *pixels = malloc(rowBytes * (size_t)g_gameHeight);
+    if (!pixels)
+        return;
+
+    GLint readFramebuffer, readBuffer, alignment, packBuffer;
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &readFramebuffer);
+    glGetIntegerv(GL_PACK_ALIGNMENT, &alignment);
+    glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &packBuffer);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+    glGetIntegerv(GL_READ_BUFFER, &readBuffer);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    glReadBuffer(GL_BACK);
+    glPixelStorei(GL_PACK_ALIGNMENT, 4);
+    glReadPixels(0, 0, g_gameWidth, g_gameHeight, GL_BGR, GL_UNSIGNED_BYTE, pixels);
+    glPixelStorei(GL_PACK_ALIGNMENT, alignment);
+    glReadBuffer((GLenum)readBuffer);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, (GLuint)packBuffer);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)readFramebuffer);
+
+    char path[MAX_PATH];
+    snprintf(path, sizeof(path), "kitten/frame_%u.bmp", presented);
+    FILE *out = fopen(path, "wb");
+    if (out)
+    {
+        BITMAPINFOHEADER info = {.biSize = sizeof(info), .biWidth = g_gameWidth, .biHeight = g_gameHeight,
+                                 .biPlanes = 1, .biBitCount = 24};
+        BITMAPFILEHEADER file = {.bfType = 0x4D42, .bfOffBits = sizeof(file) + sizeof(info)};
+        file.bfSize = file.bfOffBits + (DWORD)(rowBytes * (size_t)g_gameHeight);
+        fwrite(&file, sizeof(file), 1, out);
+        fwrite(&info, sizeof(info), 1, out);
+        fwrite(pixels, rowBytes, (size_t)g_gameHeight, out);
+        fclose(out);
+        log_info(plfGUI, "WMMT4: wrote %s", path);
+    }
+    free(pixels);
+}
+
+static void dump_and_scale_picture(void)
+{
+    dump_picture();
+    scale_picture();
+}
+
+static void use_game_sized_window(void)
+{
+    Config.display.fullscreen = false;
+    Config.display.width = g_gameWidth;
+    Config.display.height = g_gameHeight;
+}
+
 void wmmt4_graphics_configure(void)
 {
-    if (!Config.display.fullscreen)
-        return;
     g_gameWidth = Config.display.width;
     g_gameHeight = Config.display.height;
-
-    DEVMODE mode = {.dmSize = sizeof(mode)};
-    if (!EnumDisplaySettings(NULL, ENUM_CURRENT_SETTINGS, &mode))
+    const char *dumpEvery = getenv("KITTEN_DUMP_FRAME");
+    g_dumpEvery = dumpEvery ? atoi(dumpEvery) : 0;
+    if (g_dumpEvery > 0)
+        glx_set_swap_callbacks(dump_picture, NULL);
+    if (!Wmmt4Config.cabinet_resolution)
     {
-        log_error(plfGUI, "WMMT4: cannot read the monitor's resolution; fullscreen is off");
-        Config.display.fullscreen = false;
-        return;
+        Config.display.width = Wmmt4Config.window_width;
+        Config.display.height = Wmmt4Config.window_height;
     }
-    if ((int)mode.dmPelsWidth < g_gameWidth || (int)mode.dmPelsHeight < g_gameHeight)
+
+    int width = Config.display.width, height = Config.display.height;
+    if (Config.display.fullscreen)
     {
-        log_error(plfGUI, "WMMT4: fullscreen is not supported on a %lux%lu monitor, which is smaller than the "
-                  "game's %dx%d; fullscreen is off", mode.dmPelsWidth, mode.dmPelsHeight, g_gameWidth, g_gameHeight);
-        Config.display.fullscreen = false;
+        DEVMODE mode = {.dmSize = sizeof(mode)};
+        if (!EnumDisplaySettings(NULL, ENUM_CURRENT_SETTINGS, &mode))
+        {
+            log_error(plfGUI, "WMMT4: cannot read the monitor's resolution; the game runs in a %dx%d window",
+                      g_gameWidth, g_gameHeight);
+            use_game_sized_window();
+            return;
+        }
+        width = (int)mode.dmPelsWidth;
+        height = (int)mode.dmPelsHeight;
+    }
+    else if (width == g_gameWidth && height == g_gameHeight)
+        return;
+
+    if (width < g_gameWidth || height < g_gameHeight)
+    {
+        log_error(plfGUI, "WMMT4: a %s of %dx%d, smaller than the game's %dx%d, is not supported; the game runs "
+                  "in a %dx%d window", Config.display.fullscreen ? "monitor" : "window", width, height,
+                  g_gameWidth, g_gameHeight, g_gameWidth, g_gameHeight);
+        use_game_sized_window();
         return;
     }
 
     g_scaled = true;
-    graphics_keep_fullscreen_window();
-    glx_set_swap_callbacks(scale_picture, put_picture_back);
-    log_info(plfGUI, "WMMT4: fullscreen shows the game's %dx%d picture on %lux%lu%s", g_gameWidth, g_gameHeight,
-             mode.dmPelsWidth, mode.dmPelsHeight, Wmmt4Config.stretch ? " (stretched)" : " (black bars)");
+    graphics_keep_window_size(g_gameWidth, g_gameHeight);
+    glx_set_swap_callbacks(g_dumpEvery > 0 ? dump_and_scale_picture : scale_picture, put_picture_back);
+    log_info(plfGUI, "WMMT4: the game's %dx%d picture is shown in a %dx%d %s%s", g_gameWidth, g_gameHeight, width,
+             height, Config.display.fullscreen ? "fullscreen window" : "window",
+             Wmmt4Config.stretch ? " (stretched)" : " (black bars)");
 }

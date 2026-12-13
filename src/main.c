@@ -205,6 +205,7 @@ LONG CALLBACK myVectoredHandler(PEXCEPTION_POINTERS ExceptionInfo)
     else if (SUCCEEDED(exceptionCode))
         return EXCEPTION_CONTINUE_SEARCH;
 
+    glTrace_snapshotOtherThreads();
     fprintf(stderr, "\n*** CRASH: %s (0x%08lX) at EIP=0x%08lX ***\n",
             exceptionName(exceptionCode), exceptionCode, ctx->Eip);
 

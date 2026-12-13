@@ -58,7 +58,13 @@ int hook_XGetWindowAttributes(Display *dpy, Window window, XWindowAttributes *at
     };
     RECT rect = {0};
     POINT position = {0};
-    if (window == 1 || graphics_keeps_fullscreen_window((HWND)window))
+    int guestWidth, guestHeight;
+    if (graphics_keeps_window_size((HWND)window, &guestWidth, &guestHeight))
+    {
+        rect.right = guestWidth;
+        rect.bottom = guestHeight;
+    }
+    else if (window == 1)
     {
         rect.right = Config.display.width;
         rect.bottom = Config.display.height;
@@ -77,7 +83,7 @@ int hook_XGetWindowAttributes(Display *dpy, Window window, XWindowAttributes *at
 int hook_XMoveResizeWindow(Display *dpy, Window window, int x, int y, unsigned width, unsigned height)
 {
     HWND target = (HWND)window;
-    if (graphics_keeps_fullscreen_window(target))
+    if (graphics_keeps_window_size(target, NULL, NULL))
         return 1;
     RECT rect = {0, 0, (LONG)width, (LONG)height};
     DWORD style = GetWindowLong(target, GWL_STYLE);

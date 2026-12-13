@@ -216,16 +216,25 @@ bool graphics_owns_window_position(HWND window)
     return useWindowThread && window == g_Window && !Config.display.fullscreen;
 }
 
-static bool keepFullscreenWindow;
+static bool keepWindowSize;
+static int guestWidth, guestHeight;
 
-void graphics_keep_fullscreen_window(void)
+void graphics_keep_window_size(int width, int height)
 {
-    keepFullscreenWindow = true;
+    keepWindowSize = true;
+    guestWidth = width;
+    guestHeight = height;
 }
 
-bool graphics_keeps_fullscreen_window(HWND window)
+bool graphics_keeps_window_size(HWND window, int *width, int *height)
 {
-    return keepFullscreenWindow && window == g_Window && Config.display.fullscreen;
+    if (!keepWindowSize || (window != g_Window && window != (HWND)1))
+        return false;
+    if (width)
+        *width = guestWidth;
+    if (height)
+        *height = guestHeight;
+    return true;
 }
 
 static void center_window_in_work_area(void)

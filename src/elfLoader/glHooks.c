@@ -604,6 +604,41 @@ void __attribute__((cdecl)) wrap_glGenFramebuffersEXT(GLsizei n, GLuint *framebu
 }
 
 static GLuint g_defaultFramebuffer;
+static const GLHooksFramebufferObserver *g_framebufferObserver;
+
+void GLHooks_SetFramebufferObserver(const GLHooksFramebufferObserver *observer)
+{
+    g_framebufferObserver = observer;
+}
+
+static void set_capability(GLenum capability, bool enable)
+{
+    if (g_framebufferObserver)
+        enable = g_framebufferObserver->capability(capability, enable);
+    if (enable && glad_glEnable)
+        glad_glEnable(capability);
+    else if (!enable && glad_glDisable)
+        glad_glDisable(capability);
+}
+
+void __attribute__((cdecl)) hook_glEnable(GLenum capability)
+{
+    set_capability(capability, true);
+}
+
+void __attribute__((cdecl)) hook_glDisable(GLenum capability)
+{
+    set_capability(capability, false);
+}
+
+void __attribute__((cdecl)) wrap_glGenerateMipmapEXT(GLenum target)
+{
+    if (g_framebufferObserver)
+        g_framebufferObserver->beforeGenerateMipmap();
+    if (glad_glGenerateMipmapEXT)
+        glad_glGenerateMipmapEXT(target);
+}
+
 static LONG sharedFramebufferUpdates;
 
 void GLHooks_EnableSharedFramebufferUpdates(void)
@@ -638,6 +673,8 @@ void __attribute__((cdecl)) wrap_glBindFramebufferEXT(GLenum target, GLuint fram
     if (framebuffer == 0)
         framebuffer = g_defaultFramebuffer;
     trace_framebuffer_bind(target, framebuffer);
+    if (g_framebufferObserver)
+        framebuffer = g_framebufferObserver->bind(target, framebuffer);
     /* Unlike the core call, the first EXT bind can create a shareable framebuffer. */
     if (glad_glBindFramebufferEXT)
         glad_glBindFramebufferEXT(target, framebuffer);
@@ -690,6 +727,8 @@ void GLHooks_SetDefaultReadResolver(GLHooksReadResolver resolver)
 
 static GLuint begin_default_read(void)
 {
+    if (g_framebufferObserver)
+        g_framebufferObserver->beforeRead();
     if (!g_defaultReadResolver || !g_defaultFramebuffer)
         return 0;
     GLint bound = 0;
@@ -777,6 +816,8 @@ void __attribute__((cdecl)) wrap_glFramebufferTexture2DEXT(GLenum target, GLenum
         glTrace_record(GLT_ATTACH_TEXTURE, glTrace_drawFramebuffer(), attachment, texture, (uint32_t)level);
         glad_glFramebufferTexture2DEXT(target, attachment, textarget, texture, level);
         complete_shared_framebuffer_update();
+        if (g_framebufferObserver)
+            g_framebufferObserver->attached(textarget, texture);
     }
 }
 
@@ -793,6 +834,8 @@ void __attribute__((cdecl)) wrap_glDeleteFramebuffersEXT(GLsizei n, const GLuint
     }
     if (glad_glDeleteFramebuffersEXT)
         glad_glDeleteFramebuffersEXT(n, framebuffers);
+    if (g_framebufferObserver)
+        g_framebufferObserver->deletedFramebuffers();
 }
 
 GLenum __attribute__((cdecl)) wrap_glCheckFramebufferStatusEXT(GLenum target)
@@ -843,6 +886,8 @@ void __attribute__((cdecl)) wrap_glFramebufferRenderbufferEXT(GLenum target, GLe
         glTrace_record(GLT_ATTACH_RENDERBUFFER, glTrace_drawFramebuffer(), attachment, renderbuffer, 0);
         glad_glFramebufferRenderbufferEXT(target, attachment, renderbuffertarget, renderbuffer);
         complete_shared_framebuffer_update();
+        if (g_framebufferObserver)
+            g_framebufferObserver->attached(0, 0);
     }
 }
 
@@ -999,6 +1044,8 @@ void __attribute__((cdecl)) wrap_glDeleteTextures(GLsizei n, const GLuint *textu
     tfOnDeleteTextures(n, textures);
     if (glad_glDeleteTextures)
         glad_glDeleteTextures(n, textures);
+    if (g_framebufferObserver && textures)
+        g_framebufferObserver->deletedTextures(n, textures);
 }
 
 void hook_glBindTexture(GLenum target, GLuint texture)
@@ -1065,6 +1112,9 @@ typedef struct
 static const GLHookEntry s_hookTable[] = {
     /* Hand-written hooks. */
     { "glViewport", (void *)&hook_glViewport },
+    { "glEnable", (void *)&hook_glEnable },
+    { "glDisable", (void *)&hook_glDisable },
+    { "glGenerateMipmapEXT", (void *)&wrap_glGenerateMipmapEXT },
     { "glTexImage2D", (void *)&hook_glTexImage2D },
     { "glTexSubImage2D", (void *)&hook_glTexSubImage2D },
     { "glCompressedTexImage2D", (void *)&hook_glCompressedTexImage2D },

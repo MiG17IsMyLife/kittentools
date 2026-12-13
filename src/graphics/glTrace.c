@@ -1,6 +1,8 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <stdbool.h>
 #include <stdlib.h>
+#include <string.h>
 #include "glTrace.h"
 #include "../log/log.h"
 
@@ -21,6 +23,24 @@ static uint64_t g_ticksPerSecond;
 static ThreadTrace *g_threads[MAX_TRACED_THREADS];
 static volatile LONG g_threadCount;
 static SRWLOCK g_threadsLock = SRWLOCK_INIT;
+
+#define SNAPSHOT_FRAMES 24
+#define SNAPSHOT_STACK_WORDS 768
+#define SNAPSHOT_CODE_WORDS 48
+
+typedef struct {
+    uint32_t thread;
+    bool taken;
+    uint32_t eip;
+    uint32_t frames[SNAPSHOT_FRAMES];
+    uint32_t frameCount;
+    uint32_t codeWords[SNAPSHOT_CODE_WORDS];
+    uint32_t codeWordCount;
+} ThreadSnapshot;
+
+static ThreadSnapshot g_snapshots[MAX_TRACED_THREADS];
+static LONG g_snapshotCount;
+static uint64_t g_crashTicks;
 
 void glTrace_enable(void)
 {
@@ -107,12 +127,127 @@ uint32_t glTrace_texture(void)
     return trace ? trace->texture : 0;
 }
 
+static bool read_word(uint32_t address, uint32_t *value)
+{
+    SIZE_T read = 0;
+    return ReadProcessMemory(GetCurrentProcess(), (LPCVOID)(uintptr_t)address, value, sizeof(*value), &read) &&
+           read == sizeof(*value);
+}
+
+static bool is_code(uint32_t address)
+{
+    MEMORY_BASIC_INFORMATION memory;
+    const DWORD executable = PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+    return VirtualQuery((LPCVOID)(uintptr_t)address, &memory, sizeof(memory)) && memory.State == MEM_COMMIT &&
+           (memory.Protect & executable);
+}
+
+/* Uses no heap and no lock: the thread may be stopped while it holds one. */
+static void snapshot_stopped_thread(HANDLE thread, ThreadSnapshot *snapshot)
+{
+    CONTEXT context = {.ContextFlags = CONTEXT_CONTROL};
+    if (!GetThreadContext(thread, &context))
+        return;
+    snapshot->taken = true;
+    snapshot->eip = context.Eip;
+
+    uint32_t frame = context.Ebp, next, returnAddress;
+    while (snapshot->frameCount < SNAPSHOT_FRAMES && read_word(frame, &next) && read_word(frame + 4, &returnAddress))
+    {
+        if (!returnAddress)
+            break;
+        snapshot->frames[snapshot->frameCount++] = returnAddress;
+        if (next <= frame)
+            break;
+        frame = next;
+    }
+
+    for (uint32_t i = 0; i < SNAPSHOT_STACK_WORDS && snapshot->codeWordCount < SNAPSHOT_CODE_WORDS; i++)
+    {
+        uint32_t word;
+        if (!read_word(context.Esp + i * 4, &word))
+            break;
+        if (is_code(word))
+            snapshot->codeWords[snapshot->codeWordCount++] = word;
+    }
+}
+
+void glTrace_snapshotOtherThreads(void)
+{
+    if (!g_enabled)
+        return;
+    memset(g_snapshots, 0, sizeof(g_snapshots));
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    g_crashTicks = (uint64_t)now.QuadPart;
+
+    LONG threads = g_threadCount;
+    for (LONG i = 0; i < threads; i++)
+    {
+        ThreadSnapshot *snapshot = &g_snapshots[i];
+        snapshot->thread = g_threads[i]->thread;
+        if (snapshot->thread == GetCurrentThreadId())
+            continue;
+        HANDLE thread = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, FALSE, snapshot->thread);
+        if (!thread)
+            continue;
+        if (SuspendThread(thread) != (DWORD)-1)
+        {
+            snapshot_stopped_thread(thread, snapshot);
+            ResumeThread(thread);
+        }
+        CloseHandle(thread);
+    }
+    g_snapshotCount = threads;
+}
+
+static void write_address(FILE *out, const char *label, uint32_t address)
+{
+    MEMORY_BASIC_INFORMATION memory;
+    char path[MAX_PATH];
+    if (VirtualQuery((LPCVOID)(uintptr_t)address, &memory, sizeof(memory)) && memory.Type == MEM_IMAGE &&
+        GetModuleFileNameA((HMODULE)memory.AllocationBase, path, sizeof(path)))
+    {
+        const char *name = strrchr(path, '\\');
+        fprintf(out, "  %s %s + 0x%x\n", label, name ? name + 1 : path,
+                (unsigned)(address - (uint32_t)(uintptr_t)memory.AllocationBase));
+    }
+    else
+        fprintf(out, "  %s 0x%08x\n", label, (unsigned)address);
+}
+
+static void write_snapshots(FILE *out)
+{
+    fprintf(out, "========== OTHER GL THREADS AT THE CRASH ==========\n");
+    for (LONG i = 0; i < g_snapshotCount; i++)
+    {
+        const ThreadSnapshot *snapshot = &g_snapshots[i];
+        if (snapshot->thread == GetCurrentThreadId())
+            continue;
+        fprintf(out, "thread %u%s\n", (unsigned)snapshot->thread, snapshot->taken ? "" : ": not read");
+        if (!snapshot->taken)
+            continue;
+        write_address(out, "at    ", snapshot->eip);
+        for (uint32_t frame = 0; frame < snapshot->frameCount; frame++)
+            write_address(out, "frame ", snapshot->frames[frame]);
+        /* Driver code keeps no frame pointers; some of these words are left from earlier calls. */
+        for (uint32_t word = 0; word < snapshot->codeWordCount; word++)
+            write_address(out, "stack ", snapshot->codeWords[word]);
+    }
+    fprintf(out, "========================================\n\n");
+}
+
 void glTrace_write(FILE *out)
 {
     if (!g_enabled)
         return;
     LARGE_INTEGER now;
     QueryPerformanceCounter(&now);
+    if (g_snapshotCount)
+    {
+        now.QuadPart = (LONGLONG)g_crashTicks;
+        write_snapshots(out);
+    }
     LONG threads = g_threadCount;
     GlTraceEntry *entries = malloc((size_t)threads * GL_TRACE_RING_SIZE * sizeof(*entries));
     if (!entries)

@@ -3,6 +3,7 @@
 
 #include "wmmt4Config.h"
 #include "wmmt4Graphics.h"
+#include "wmmt4Msaa.h"
 #include "graphics/internalRes.h"
 #include "graphics/msaa.h"
 #include "graphics/textureFilter.h"
@@ -43,12 +44,13 @@ void wmmt4_configure_display(void)
 {
     Config.display.fullscreen = Wmmt4Config.fullscreen;
     Config.display.borderless = Wmmt4Config.borderless;
-    Config.display.dipsw = Wmmt4Config.cabinet_resolution;
+    Config.display.dipsw = true;
     Config.sysconf.dipsw = Wmmt4Config.dip_switches;
-    Config.display.width = Wmmt4Config.window_width;
-    Config.display.height = Wmmt4Config.window_height;
-    Config.display.render_scale = Wmmt4Config.render_scale;
-    Config.display.msaa_samples = Wmmt4Config.msaa_samples;
+    if (Wmmt4Config.render_scale != 1)
+        log_warn(plfGUI, "WMMT4: render_scale is not supported in this game and is not used");
+    Config.display.render_scale = 1;
+    Config.display.msaa_samples = 0;
+    wmmt4_msaa_configure(Wmmt4Config.msaa_samples);
     Config.display.anisotropic = Wmmt4Config.anisotropic;
     config_apply_display_resolution();
     wmmt4_graphics_configure();

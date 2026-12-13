@@ -11,6 +11,22 @@ void GLHooks_SetDefaultFramebuffer(GLuint fbo);
 typedef GLuint (*GLHooksReadResolver)(void);
 void GLHooks_SetDefaultReadResolver(GLHooksReadResolver resolver);
 
+/* For a game that binds framebuffer objects of its own in place of the guest's. Every member must be set. */
+typedef struct GLHooksFramebufferObserver
+{
+    /* Returns the framebuffer object to bind. */
+    GLuint (*bind)(GLenum target, GLuint framebuffer);
+    /* 0 and 0 for a renderbuffer. */
+    void (*attached)(GLenum textureTarget, GLuint texture);
+    void (*deletedFramebuffers)(void);
+    void (*deletedTextures)(GLsizei count, const GLuint *textures);
+    void (*beforeRead)(void);
+    void (*beforeGenerateMipmap)(void);
+    /* Returns whether the capability is to be enabled. */
+    bool (*capability)(GLenum capability, bool enable);
+} GLHooksFramebufferObserver;
+void GLHooks_SetFramebufferObserver(const GLHooksFramebufferObserver *observer);
+
 void __attribute__((cdecl)) wrap_glVertex3f(GLfloat x, GLfloat y, GLfloat z);
 void __attribute__((cdecl)) wrap_glNormal3f(GLfloat nx, GLfloat ny, GLfloat nz);
 void __attribute__((cdecl)) wrap_glNormal3fv(const GLfloat *normal);

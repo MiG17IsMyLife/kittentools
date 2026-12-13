@@ -21,5 +21,8 @@ void glTrace_noteTexture(uint32_t texture);
 uint32_t glTrace_drawFramebuffer(void);
 uint32_t glTrace_texture(void);
 
+/* For the crash handler, before glTrace_write: keeps where each other thread with records was. */
+void glTrace_snapshotOtherThreads(void);
+
 /* For the crash handler: every thread's records, oldest first. Takes no lock. */
 void glTrace_write(FILE *out);
