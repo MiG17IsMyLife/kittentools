@@ -12,6 +12,8 @@ void startGraphics();
 void graphics_set_window_title(const char *title);
 void graphics_use_window_thread(void);
 bool graphics_owns_window_position(HWND window);
+void graphics_keep_fullscreen_window(void);
+bool graphics_keeps_fullscreen_window(HWND window);
 void createWindow();
 void ensureGraphicsContext(void);
 int makeGLCurrent(HWND win, HGLRC ctx);

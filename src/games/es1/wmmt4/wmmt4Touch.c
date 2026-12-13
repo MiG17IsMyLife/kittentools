@@ -8,6 +8,7 @@
 #include "graphics/gui.h"
 #include "log/log.h"
 #include "wmmt4Config.h"
+#include "wmmt4Graphics.h"
 #include "wmmt4Touch.h"
 
 /* The touch panel fields read by the WMN4r 1.10.18 menu. */
@@ -46,11 +47,11 @@ static void update_touch(Wmmt4Touch *touch)
     POINT pointer;
     RECT rect;
     if (!GetCursorPos(&pointer) || !ScreenToClient(g_Window, &pointer) ||
-        !GetClientRect(g_Window, &rect) || !PtInRect(&rect, pointer))
+        !wmmt4_picture_rect(&rect) || !PtInRect(&rect, pointer))
         return;
 
-    touch->x = pointer.x * 1360 / rect.right;
-    touch->y = pointer.y * 768 / rect.bottom;
+    touch->x = (pointer.x - rect.left) * 1360 / (rect.right - rect.left);
+    touch->y = (pointer.y - rect.top) * 768 / (rect.bottom - rect.top);
     touch->pressed = 1;
 }
 

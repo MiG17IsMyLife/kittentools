@@ -52,6 +52,29 @@ void fpsLimiterWaitVideoSync(uint64_t frame)
     }
 }
 
+/* A swap with SyncToVBlank=1 returns at the first retrace after the call. */
+void fpsLimiterWaitNextVideoSync(void)
+{
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    if (g_ftState == 2)
+        g_ftLimitStart = now.QuadPart;
+
+    uint64_t frame = (uint64_t)((now.QuadPart - g_qpc_start) * qpc_per_frame_den / qpc_per_frame_num) + 1;
+    LONGLONG deadline = g_qpc_start + (LONGLONG)((frame * qpc_per_frame_num + qpc_per_frame_den - 1) / qpc_per_frame_den);
+    while (now.QuadPart < deadline)
+    {
+        if (deadline - now.QuadPart > g_qpc_freq.QuadPart / 1000)
+            SwitchToThread();
+        else
+            _mm_pause();
+        QueryPerformanceCounter(&now);
+    }
+
+    if (g_ftState == 2)
+        g_ftLimitEnd = now.QuadPart;
+}
+
 void fpsLimiter()
 {
     LARGE_INTEGER now;

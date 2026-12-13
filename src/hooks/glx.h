@@ -119,6 +119,7 @@ int hook_GlxGetVideoSync(unsigned *count);
 int hook_GlxWaitVideoSync(int divisor, int remainder, unsigned *count);
 /* Requires an initialized frame limiter. */
 void glx_use_limiter_video_sync(void);
+void glx_set_swap_callbacks(void (*before)(void), void (*after)(void));
 bool hook_GlxQueryVersion(Display *dpy, int *major, int *minor);
 const char *hook_GlxQueryExtensionsString(Display *dpy, int screen);
 const char *hook_GlxQueryServerString(Display *dpy, int screen, int name);

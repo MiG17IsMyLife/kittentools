@@ -632,6 +632,15 @@ GLXContext hook_GlxCreateContextWithConfigSGIX(Display *dpy, GLXFBConfig config,
     return hook_GlxCreateNewContext(dpy, config, render_type, share_list, direct);
 }
 
+static void (*beforeSwap)(void);
+static void (*afterSwap)(void);
+
+void glx_set_swap_callbacks(void (*before)(void), void (*after)(void))
+{
+    beforeSwap = before;
+    afterSwap = after;
+}
+
 void hook_GlxSwapBuffers(Display *dpy, GLXDrawable drawable)
 {
     frameStall_onPresent();
@@ -639,14 +648,21 @@ void hook_GlxSwapBuffers(Display *dpy, GLXDrawable drawable)
 
     irOnSwap(msGetSinkFBO()); /* guarantee the sink/composite FBO is scaled */
     msOnSwap();               /* resolve the sink FBO if the engine presented it dirty */
+    if (beforeSwap)
+        beforeSwap();
     uint64_t waitStarted = frameStall_begin();
-    fpsLimiter();
+    if (useLimiterVideoSync)
+        fpsLimiterWaitNextVideoSync();
+    else
+        fpsLimiter();
     frameStall_end(STALL_WAIT, waitStarted, 0, NULL);
     frameTimeLog_beforeSwap();
     uint64_t swapStarted = frameStall_begin();
     SwapBuffers(g_WindowDC);
     frameStall_end(STALL_SWAP, swapStarted, 0, NULL);
     frameTimeLog_afterSwap();
+    if (afterSwap)
+        afterSwap();
 }
 
 void hook_gluPerspective(double fovy, double aspect, double zNear, double zFar)

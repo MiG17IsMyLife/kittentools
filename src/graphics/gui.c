@@ -216,6 +216,18 @@ bool graphics_owns_window_position(HWND window)
     return useWindowThread && window == g_Window && !Config.display.fullscreen;
 }
 
+static bool keepFullscreenWindow;
+
+void graphics_keep_fullscreen_window(void)
+{
+    keepFullscreenWindow = true;
+}
+
+bool graphics_keeps_fullscreen_window(HWND window)
+{
+    return keepFullscreenWindow && window == g_Window && Config.display.fullscreen;
+}
+
 static void center_window_in_work_area(void)
 {
     MONITORINFO monitor = {.cbSize = sizeof(monitor)};

@@ -2,6 +2,7 @@
 #include <string.h>
 
 #include "wmmt4Config.h"
+#include "wmmt4Graphics.h"
 #include "graphics/internalRes.h"
 #include "graphics/msaa.h"
 #include "graphics/textureFilter.h"
@@ -50,6 +51,7 @@ void wmmt4_configure_display(void)
     Config.display.msaa_samples = Wmmt4Config.msaa_samples;
     Config.display.anisotropic = Wmmt4Config.anisotropic;
     config_apply_display_resolution();
+    wmmt4_graphics_configure();
 
     irInit();
     msInit();
