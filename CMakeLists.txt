@@ -202,4 +202,4 @@ endif()
 target_link_directories(${PROJECT_NAME} PRIVATE "libs")
 
 # Link dependencies
-target_link_libraries(${PROJECT_NAME} minhook -static-libgcc -static-libstdc++ xaudio2_9 xapofx gdi32 winmm ole32 ws2_32 opengl32 glu32 pthread psapi xinput dinput8 dxgi dxguid inih iphlpapi mfplat mf mfreadwrite propsys uuid -Wl,-Bstatic intl iconv -Wl,-Bdynamic dbghelp imm32 gdiplus dwmapi crypt32)
+target_link_libraries(${PROJECT_NAME} minhook -static-libgcc -static-libstdc++ xaudio2_9 xapofx gdi32 winmm ole32 ws2_32 opengl32 glu32 pthread psapi xinput dinput8 dxgi dxguid inih iphlpapi mfplat mf mfreadwrite propsys uuid -Wl,-Bstatic intl iconv -Wl,-Bdynamic dbghelp imm32 gdiplus dwmapi crypt32 winscard)

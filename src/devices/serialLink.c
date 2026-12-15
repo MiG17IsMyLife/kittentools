@@ -39,6 +39,7 @@ static HANDLE g_kick;
 static char g_path[MAX_PATH];
 static const char *g_name = "serial link";
 static bool g_pipe;
+static bool g_keepUntilConnected;
 
 static uint8_t g_rx[QUEUE_SIZE];
 static size_t g_rxLength;
@@ -190,7 +191,7 @@ static DWORD WINAPI link_thread(void *unused)
         bool changed = g_termiosChanged;
         struct linux_termios t = g_termios;
         g_termiosChanged = false;
-        if (handle == INVALID_HANDLE_VALUE)
+        if (handle == INVALID_HANDLE_VALUE && !g_keepUntilConnected)
             g_txLength = 0;     /* no far end to receive it */
         unlock();
 
@@ -200,6 +201,9 @@ static DWORD WINAPI link_thread(void *unused)
             handle = connect_far_end();
             if (handle == INVALID_HANDLE_VALUE)
             {
+                lock();
+                g_txLength = 0;
+                unlock();
                 if (!reportedAbsent)
                     log_warn(plfMisc, "%s: cannot open %s (%lu); retrying every %d ms", g_name, g_path,
                              GetLastError(), RETRY_MS);
@@ -323,6 +327,11 @@ void serialLinkConfigure(const char *path, const char *name)
     g_pipe = _strnicmp(g_path, "\\\\.\\pipe\\", 9) == 0;
 }
 
+void serialLinkKeepBytesUntilConnected(void)
+{
+    g_keepUntilConnected = true;
+}
+
 int serialLinkInit(void)
 {
     InitializeCriticalSection(&g_lock);
@@ -412,6 +421,16 @@ int serialLinkSetAttr(int fd, const struct linux_termios *termios)
     unlock();
     SetEvent(g_kick);
     return 0;
+}
+
+bool serialLinkReadReady(int fd)
+{
+    (void)fd;
+    lock();
+    opened();
+    const bool ready = g_rxLength != 0;
+    unlock();
+    return ready;
 }
 
 int serialLinkClose(int fd)

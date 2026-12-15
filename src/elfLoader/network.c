@@ -1185,6 +1185,34 @@ static int wait_select_timeout(struct timeval *timeout)
     return 0;
 }
 
+/* A device whose bytes come from another thread, such as a serial link, becomes readable
+   during the wait. */
+static int wait_until_device_readable(DeviceDescriptor *device, struct timeval *timeout)
+{
+    uint64_t milliseconds = UINT64_MAX;
+    if (timeout) {
+        if (timeout->tv_sec < 0 || timeout->tv_usec < 0 || timeout->tv_usec >= 1000000) {
+            errno = EINVAL;
+            return -1;
+        }
+        milliseconds = (uint64_t)timeout->tv_sec * 1000 + (timeout->tv_usec + 999) / 1000;
+    }
+    const ULONGLONG start = GetTickCount64();
+    for (;;) {
+        const uint64_t elapsed = GetTickCount64() - start;
+        const bool readable = device->readReady(device->fd);
+        if (readable || elapsed >= milliseconds) {
+            if (timeout) {
+                const uint64_t rest = readable && elapsed < milliseconds ? milliseconds - elapsed : 0;
+                timeout->tv_sec = (long)(rest / 1000);
+                timeout->tv_usec = (long)(rest % 1000) * 1000;
+            }
+            return readable;
+        }
+        Sleep(1);
+    }
+}
+
 int hook_select(int nfds, linux_fd_set *readfds, linux_fd_set *writefds, linux_fd_set *exceptfds, struct timeval *timeout)
 {
     if (nfds < 0) {
@@ -1200,14 +1228,18 @@ int hook_select(int nfds, linux_fd_set *readfds, linux_fd_set *writefds, linux_f
             return device->fd;
 
         const int fd = device->fd;
-        const bool readable = readfds && LINUX_FD_ISSET(fd, readfds) && device->readReady(fd);
+        const bool wantsRead = readfds && LINUX_FD_ISSET(fd, readfds);
         const bool writable = writefds && LINUX_FD_ISSET(fd, writefds);
-        if (!readable && readfds)
-            LINUX_FD_CLR(fd, readfds);
         if (exceptfds)
             LINUX_FD_CLR(fd, exceptfds);
-        if (!readable && !writable)
-            return wait_select_timeout(timeout);
+        int readable = wantsRead && device->readReady(fd);
+        if (!readable && !writable) {
+            readable = wantsRead ? wait_until_device_readable(device, timeout) : wait_select_timeout(timeout);
+            if (readable < 0)
+                return -1;
+        }
+        if (!readable && readfds)
+            LINUX_FD_CLR(fd, readfds);
         return readable + writable;
     }
 

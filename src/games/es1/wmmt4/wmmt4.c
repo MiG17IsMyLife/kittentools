@@ -7,6 +7,7 @@
 #include "games/games.h"
 #include "devices/device.h"
 #include "devices/namcoCardReader.h"
+#include "devices/serialLink.h"
 #include "elfLoader/glHooks.h"
 #include "elfLoader/guestProcess.h"
 #include "graphics/fpsLimiter.h"
@@ -149,6 +150,29 @@ static void attach_tuning_card_reader(void)
         log_error(plfJvs, "WMMT4: cannot attach the tuning card reader on %s", reader.mountPoint);
 }
 
+static void attach_main_reader_link(void)
+{
+    DeviceDescriptor link = {
+        .fd = -1,
+        .emulate = 1,
+        .mountPoint = "/dev/ttyS3",
+        .redirectPoint = "NUL",
+        .type = DEVICE_TYPE_SERIAL3,
+        .name = "card reader",
+        .init = serialLinkInit,
+        .ioctl = serialLinkIoctl,
+        .read = serialLinkRead,
+        .write = serialLinkWrite,
+        .close = serialLinkClose,
+        .setattr = serialLinkSetAttr,
+        .readReady = serialLinkReadReady,
+    };
+    serialLinkConfigure(Wmmt4Config.card_reader_port, "Card reader");
+    serialLinkKeepBytesUntilConnected();
+    if (attachDevice(&link) != 0)
+        log_error(plfJvs, "WMMT4: cannot attach the card reader on %s", link.mountPoint);
+}
+
 static void wmmt4_init(void)
 {
     graphics_set_window_title("WANGAN MIDNIGHT MAXIMUM TUNE 4");
@@ -158,7 +182,9 @@ static void wmmt4_init(void)
     if (!guest_process_is_replay()) {
         wmmt4_card_reader_init();
         wmmt4_input_init();
-        h055_attach(!wmmt4_is_terminal());
+        if (wmmt4_card_reader_external())
+            attach_main_reader_link();
+        h055_attach(!wmmt4_card_reader_external(), !wmmt4_is_terminal());
         if (wmmt4_is_terminal())
             attach_tuning_card_reader();
     }

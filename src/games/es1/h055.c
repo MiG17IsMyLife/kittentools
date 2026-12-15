@@ -14,10 +14,10 @@ enum {
     HOST_TO_READER = 0xd4,
     READER_TO_HOST = 0xd5,
     ERROR_FRAME = 0x7f,
-    /* Status bytes of the commands that talk to a card. */
     STATUS_OK = 0x00,
     RF_TIMEOUT = 0x01,
-    MIFARE_AUTHENTICATION_ERROR = 0x14,
+    /* BngRw reads status 01 of an authentication as a refusal and tries the next key (WMN4r 0x8acdfb4, 0x8ac4ee8). */
+    MIFARE_AUTHENTICATION_REFUSED = RF_TIMEOUT,
     GET_FIRMWARE_VERSION = 0x02,
     READ_REGISTER = 0x06,
     WRITE_REGISTER = 0x08,
@@ -35,7 +35,14 @@ enum {
     IN_SELECT = 0x54,
     IN_COMMUNICATE_THRU_TIMEOUT = 0xa0,
     TYPE_A_106_KBPS = 0x00,
-    CARD_TARGET = 1, /* the reader is asked for one card and numbers it 1 */
+    FELICA_212_KBPS = 0x01,
+    FELICA_424_KBPS = 0x02,
+    FELICA_POLLING = 0x00,
+    FELICA_POLLING_DATA_SIZE = 5,
+    FELICA_POLLING_RESPONSE = 0x01,
+    FELICA_POLLING_RESPONSE_SIZE = 0x12,
+    FELICA_POLLING_RESPONSE_WITH_CODE_SIZE = 0x14,
+    CARD_TARGET = 1,
     MIFARE_AUTHENTICATE_A = 0x60,
     MIFARE_AUTHENTICATE_B = 0x61,
     MIFARE_READ = 0x30,
@@ -53,17 +60,23 @@ typedef struct {
     uint8_t rfRegisters[256];
     uint8_t sfrRegisters[256];
     H055ReaderPlace place;
-    /* The card the game found with InListPassiveTarget and has not released. */
     bool cardFound;
-    uint8_t foundUid[H055_MIFARE_UID_SIZE];
+    uint8_t foundUidSize;
+    uint8_t foundUid[H055_UID_MAX];
     bool sector0Open;
 } H055Reader;
 
 static H055CardSource cardSource;
+static const H055CardRelay *cardRelay;
 
 void h055_set_card_source(H055CardSource source)
 {
     cardSource = source;
+}
+
+void h055_set_card_relay(const H055CardRelay *relay)
+{
+    cardRelay = relay;
 }
 
 static uint8_t sum_bytes(const uint8_t *bytes, size_t count)
@@ -101,53 +114,151 @@ static void forget_card(H055Reader *reader)
     reader->sector0Open = false;
 }
 
-static bool card_on_reader(const H055Reader *reader, H055MifareCard *card)
+static bool card_on_reader(const H055Reader *reader, H055Card *card)
 {
     return cardSource && cardSource(reader->place, card);
 }
 
-/* The card the game found, if it is still on the reader. */
-static bool found_card(H055Reader *reader, H055MifareCard *card)
+static bool found_card(H055Reader *reader, H055Card *card)
 {
-    if (reader->cardFound && card_on_reader(reader, card) &&
-        memcmp(card->uid, reader->foundUid, sizeof(card->uid)) == 0)
+    if (reader->cardFound && card_on_reader(reader, card) && card->uidSize == reader->foundUidSize &&
+        memcmp(card->uid, reader->foundUid, card->uidSize) == 0)
         return true;
     forget_card(reader);
     return false;
 }
 
-/* InListPassiveTarget for one Type A card. After the two fixed bytes the game
- * may name the UID of the card it wants. FeliCa cards are not emulated. */
+/* The initiator data is Polling without its length byte (WMN4r 0x8ace8b8). */
+static int list_felica_card(H055Reader *reader, const uint8_t *pollingData, size_t pollingSize, uint8_t *reply)
+{
+    H055Card card;
+    reply[0] = 0;
+    if (pollingSize != FELICA_POLLING_DATA_SIZE || pollingData[0] != FELICA_POLLING)
+        return -1;
+    if (!cardRelay || !card_on_reader(reader, &card) || card.kind != H055_FELICA_CARD)
+        return 1;
+
+    uint8_t frame[1 + FELICA_POLLING_DATA_SIZE];
+    frame[0] = sizeof(frame);
+    memcpy(frame + 1, pollingData, pollingSize);
+    uint8_t response[H055_FELICA_FRAME_MAX];
+    uint8_t responseSize = 0;
+    if (cardRelay->felica(reader->place, frame, sizeof(frame), response, &responseSize) != H055_CARD_DONE)
+        return 1;
+    const bool sizeKnown =
+        responseSize == FELICA_POLLING_RESPONSE_SIZE || responseSize == FELICA_POLLING_RESPONSE_WITH_CODE_SIZE;
+    if (!sizeKnown || response[1] != FELICA_POLLING_RESPONSE) {
+        log_debug(plfJvs, "H055: the FeliCa card answered polling with %u bytes", responseSize);
+        return 1;
+    }
+    reply[0] = 1;
+    reply[1] = CARD_TARGET;
+    memcpy(reply + 2, response, responseSize);
+    return 2 + responseSize;
+}
+
 static int list_card(H055Reader *reader, const uint8_t *data, size_t size, uint8_t *reply)
 {
-    H055MifareCard card;
+    H055Card card;
     const uint8_t *wantedUid = data + 2;
     const size_t wantedSize = size - 2;
     forget_card(reader);
-    reply[0] = 0; /* No cards detected. */
-    if (data[1] != TYPE_A_106_KBPS || !card_on_reader(reader, &card))
+    if (data[1] == FELICA_212_KBPS || data[1] == FELICA_424_KBPS)
+        return list_felica_card(reader, data + 2, size - 2, reply);
+    reply[0] = 0;
+    if (data[1] != TYPE_A_106_KBPS || !card_on_reader(reader, &card) || card.kind != H055_TYPE_A_CARD)
         return 1;
-    if (wantedSize && (wantedSize != sizeof(card.uid) || memcmp(wantedUid, card.uid, wantedSize) != 0))
+    if (wantedSize && (wantedSize != card.uidSize || memcmp(wantedUid, card.uid, wantedSize) != 0))
         return 1;
 
     reader->cardFound = true;
-    memcpy(reader->foundUid, card.uid, sizeof(card.uid));
+    reader->foundUidSize = card.uidSize;
+    memcpy(reader->foundUid, card.uid, card.uidSize);
     reply[0] = 1;
     reply[1] = CARD_TARGET;
     reply[2] = card.sensRes[0];
     reply[3] = card.sensRes[1];
     reply[4] = card.selRes;
-    reply[5] = sizeof(card.uid);
-    memcpy(reply + 6, card.uid, sizeof(card.uid));
-    return 6 + (int)sizeof(card.uid);
+    reply[5] = card.uidSize;
+    memcpy(reply + 6, card.uid, card.uidSize);
+    return 6 + card.uidSize;
 }
 
-/* InDataExchange with a Mifare Classic command. Only what a game needs to
- * read sector 0 with key A is emulated; writing, value commands and key B
- * are not. */
+/* Not emulated: writing, value commands and key B. */
+static bool same_uid(const H055Card *card, const uint8_t *uid, size_t uidSize)
+{
+    return uidSize == card->uidSize && memcmp(uid, card->uid, uidSize) == 0;
+}
+
+static int exchange_with_held_card(H055Reader *reader, const H055Card *card, uint8_t command, uint8_t block,
+                                   const uint8_t *key, const uint8_t *uid, size_t uidSize, uint8_t *reply)
+{
+    if (command == MIFARE_READ) {
+        if (!reader->sector0Open || block >= H055_MIFARE_SECTOR_BLOCKS) {
+            reader->sector0Open = false;
+            reply[0] = RF_TIMEOUT;
+            return 1;
+        }
+        reply[0] = STATUS_OK;
+        memcpy(reply + 1, card->sector0[block], H055_MIFARE_BLOCK_SIZE);
+        if (block == MIFARE_TRAILER_BLOCK)
+            memset(reply + 1, 0, H055_MIFARE_KEY_SIZE); /* key A reads as zeros */
+        return 1 + H055_MIFARE_BLOCK_SIZE;
+    }
+
+    reader->sector0Open = command == MIFARE_AUTHENTICATE_A && block < H055_MIFARE_SECTOR_BLOCKS &&
+                          memcmp(key, card->sector0[MIFARE_TRAILER_BLOCK], H055_MIFARE_KEY_SIZE) == 0 &&
+                          same_uid(card, uid, uidSize);
+    if (!reader->sector0Open) {
+        if (block >= H055_MIFARE_SECTOR_BLOCKS)
+            log_debug(plfJvs, "H055: only sector 0 of a card is emulated (block %u refused)", block);
+        else if (command == MIFARE_AUTHENTICATE_B)
+            log_debug(plfJvs, "H055: key B of a card is not emulated");
+    }
+    reply[0] = reader->sector0Open ? STATUS_OK : MIFARE_AUTHENTICATION_REFUSED;
+    return 1;
+}
+
+static int exchange_with_relayed_card(H055Reader *reader, const H055Card *card, uint8_t command, uint8_t block,
+                                      const uint8_t *key, const uint8_t *uid, size_t uidSize, uint8_t *reply)
+{
+    if (!cardRelay) {
+        reply[0] = RF_TIMEOUT;
+        return 1;
+    }
+    if (command == MIFARE_READ) {
+        uint8_t data[H055_MIFARE_BLOCK_SIZE];
+        if (cardRelay->read(reader->place, block, data) != H055_CARD_DONE) {
+            reply[0] = RF_TIMEOUT;
+            return 1;
+        }
+        reply[0] = STATUS_OK;
+        memcpy(reply + 1, data, sizeof(data));
+        return 1 + H055_MIFARE_BLOCK_SIZE;
+    }
+
+    H055CardAnswer answer = H055_CARD_REFUSED;
+    if (same_uid(card, uid, uidSize))
+        answer = cardRelay->authenticate(reader->place, command == MIFARE_AUTHENTICATE_B, block, key);
+    else
+        log_debug(plfJvs, "H055: the game authenticates with a UID other than the card's");
+    switch (answer) {
+    case H055_CARD_DONE:
+        reply[0] = STATUS_OK;
+        break;
+    case H055_CARD_REFUSED:
+        reply[0] = MIFARE_AUTHENTICATION_REFUSED;
+        break;
+    case H055_CARD_GONE:
+        reply[0] = RF_TIMEOUT;
+        break;
+    }
+    return 1;
+}
+
 static int exchange_with_card(H055Reader *reader, const uint8_t *data, size_t size, uint8_t *reply)
 {
-    H055MifareCard card;
+    H055Card card;
     if (size < 3 || data[0] != CARD_TARGET)
         return -1;
     const uint8_t command = data[1];
@@ -156,43 +267,56 @@ static int exchange_with_card(H055Reader *reader, const uint8_t *data, size_t si
     const size_t argumentsSize = size - 3;
     if (command != MIFARE_AUTHENTICATE_A && command != MIFARE_AUTHENTICATE_B && command != MIFARE_READ)
         return -1;
+    size_t uidSize = 0;
+    if (command == MIFARE_READ) {
+        if (argumentsSize)
+            return -1;
+    } else {
+        if (argumentsSize < H055_MIFARE_KEY_SIZE)
+            return -1;
+        uidSize = argumentsSize - H055_MIFARE_KEY_SIZE;
+        if (uidSize != H055_MIFARE_UID_SIZE && uidSize != H055_DOUBLE_UID_SIZE)
+            return -1;
+    }
+    const uint8_t *key = arguments;
+    const uint8_t *uid = arguments + H055_MIFARE_KEY_SIZE;
 
     if (!found_card(reader, &card)) {
         reply[0] = RF_TIMEOUT;
         return 1;
     }
+    if (card.relayed)
+        return exchange_with_relayed_card(reader, &card, command, block, key, uid, uidSize, reply);
+    return exchange_with_held_card(reader, &card, command, block, key, uid, uidSize, reply);
+}
 
-    if (command == MIFARE_READ) {
-        if (argumentsSize)
-            return -1;
-        /* A card does not answer a read it has not opened the sector for. */
-        if (!reader->sector0Open || block >= H055_MIFARE_SECTOR_BLOCKS) {
-            reader->sector0Open = false;
-            reply[0] = RF_TIMEOUT;
-            return 1;
-        }
-        reply[0] = STATUS_OK;
-        memcpy(reply + 1, card.sector0[block], H055_MIFARE_BLOCK_SIZE);
-        if (block == MIFARE_TRAILER_BLOCK)
-            memset(reply + 1, 0, H055_MIFARE_KEY_SIZE); /* key A reads as zeros */
-        return 1 + H055_MIFARE_BLOCK_SIZE;
-    }
-
-    if (argumentsSize != H055_MIFARE_KEY_SIZE + sizeof(card.uid))
+/* rcs956_felica_command of the WMMT5 debug build. */
+static int communicate_with_card(H055Reader *reader, uint8_t command, const uint8_t *data, size_t size,
+                                 uint8_t *reply)
+{
+    const size_t timeoutSize = command == IN_COMMUNICATE_THRU_TIMEOUT ? 2 : 0;
+    if (size < timeoutSize)
         return -1;
-    const uint8_t *key = arguments;
-    const uint8_t *uid = arguments + H055_MIFARE_KEY_SIZE;
-    reader->sector0Open = command == MIFARE_AUTHENTICATE_A && block < H055_MIFARE_SECTOR_BLOCKS &&
-                          memcmp(key, card.sector0[MIFARE_TRAILER_BLOCK], H055_MIFARE_KEY_SIZE) == 0 &&
-                          memcmp(uid, card.uid, sizeof(card.uid)) == 0;
-    if (!reader->sector0Open) {
-        if (block >= H055_MIFARE_SECTOR_BLOCKS)
-            log_debug(plfJvs, "H055: only sector 0 of a card is emulated (block %u refused)", block);
-        else if (command == MIFARE_AUTHENTICATE_B)
-            log_debug(plfJvs, "H055: key B of a card is not emulated");
+    const uint8_t *frame = data + timeoutSize;
+    const size_t frameSize = size - timeoutSize;
+    if (frameSize && frame[0] != frameSize)
+        return -1;
+
+    H055Card card;
+    uint8_t response[H055_FELICA_FRAME_MAX];
+    uint8_t responseSize = 0;
+    reply[0] = RF_TIMEOUT;
+    if (!frameSize || !cardRelay || !card_on_reader(reader, &card) || card.kind != H055_FELICA_CARD)
+        return 1;
+    if (cardRelay->felica(reader->place, frame, (uint8_t)frameSize, response, &responseSize) != H055_CARD_DONE)
+        return 1;
+    if (1 + (size_t)responseSize > MAX_PAYLOAD_SIZE - 2) {
+        log_debug(plfJvs, "H055: a FeliCa response of %u bytes does not fit in a frame", responseSize);
+        return 1;
     }
-    reply[0] = reader->sector0Open ? STATUS_OK : MIFARE_AUTHENTICATION_ERROR;
-    return 1;
+    reply[0] = STATUS_OK;
+    memcpy(reply + 1, response, responseSize);
+    return 1 + responseSize;
 }
 
 static int read_registers(H055Reader *reader, const uint8_t *data, size_t size, uint8_t *reply)
@@ -214,7 +338,6 @@ static int write_registers(H055Reader *reader, const uint8_t *data, size_t size,
     if (!size || size % 3)
         return -1;
 
-    /* Validate every address before changing any register. */
     for (size_t i = 0; i < size; i += 3) {
         if (!register_page(reader, data[i]))
             return -1;
@@ -225,8 +348,6 @@ static int write_registers(H055Reader *reader, const uint8_t *data, size_t size,
     return 1;
 }
 
-/* BngRw sends RC-S956 commands. Return the number of reply data bytes,
- * or -1 when the command or its arguments are unsupported. */
 static int command_reply(H055Reader *reader, uint8_t command, const uint8_t *data,
                          size_t size, uint8_t *reply)
 {
@@ -267,7 +388,7 @@ static int command_reply(H055Reader *reader, uint8_t command, const uint8_t *dat
         if (size != 1)
             break;
         reset_registers(reader);
-        forget_card(reader); /* the RF field goes off, so the card starts over */
+        forget_card(reader);
         return 0;
     case SET_SERIAL_BAUD_RATE:
         return size == 1 ? 0 : -1;
@@ -282,7 +403,7 @@ static int command_reply(H055Reader *reader, uint8_t command, const uint8_t *dat
     case IN_DATA_EXCHANGE:
         return exchange_with_card(reader, data, size, reply);
     case IN_SELECT: {
-        H055MifareCard card;
+        H055Card card;
         if (size != 1 || data[0] != CARD_TARGET)
             break;
         reply[0] = found_card(reader, &card) ? STATUS_OK : RF_TIMEOUT;
@@ -290,9 +411,8 @@ static int command_reply(H055Reader *reader, uint8_t command, const uint8_t *dat
     }
     case IN_DESELECT:
     case IN_RELEASE: {
-        /* The RC-S956 repeats the card number before the status (WMN4r
-         * expects 4 bytes: D5, the command + 1, 01 and the status). */
-        H055MifareCard card;
+        /* WMN4r expects D5, the command + 1, 01 and the status. */
+        H055Card card;
         if (size != 2 || data[0] != CARD_TARGET)
             break;
         reply[0] = CARD_TARGET;
@@ -308,10 +428,30 @@ static int command_reply(H055Reader *reader, uint8_t command, const uint8_t *dat
     case IN_COMMUNICATE_THRU_TIMEOUT:
         if (!size)
             break;
-        reply[0] = RF_TIMEOUT;
-        return 1;
+        return communicate_with_card(reader, command, data, size, reply);
     }
     return -1;
+}
+
+/* Never logs keys, UIDs or block contents. */
+static void log_card_command(const H055Reader *reader, uint8_t command, const uint8_t *data, size_t size,
+                             const uint8_t *reply, int replySize)
+{
+    if (command != IN_LIST_PASSIVE_TARGET && command != IN_DATA_EXCHANGE && command != IN_SELECT &&
+        command != IN_DESELECT && command != IN_RELEASE && command != IN_COMMUNICATE_THRU &&
+        command != IN_COMMUNICATE_THRU_TIMEOUT)
+        return;
+    const int first = command == IN_DESELECT || command == IN_RELEASE ? 1 : 0;
+    const int answer = replySize > first ? reply[first] : -1;
+    if (command == IN_LIST_PASSIVE_TARGET && answer == 0)
+        return;
+    if (command == IN_DATA_EXCHANGE && size >= 3)
+        log_debug(plfJvs, "H055 reader %d: %02x %02x block %u -> %d", reader->place, command, data[1], data[2],
+                  answer);
+    else if (command == IN_LIST_PASSIVE_TARGET && size >= 2)
+        log_debug(plfJvs, "H055 reader %d: %02x type %02x -> %d", reader->place, command, data[1], answer);
+    else
+        log_debug(plfJvs, "H055 reader %d: %02x -> %d", reader->place, command, answer);
 }
 
 static void queue_reply(H055Reader *reader, const uint8_t *request, size_t size)
@@ -322,6 +462,7 @@ static void queue_reply(H055Reader *reader, const uint8_t *request, size_t size)
     uint8_t *frame = reader->reply + sizeof(ack);
     uint8_t *payload = frame + FRAME_HEADER_SIZE;
     const int replySize = command_reply(reader, request[1], request + 2, size - 2, payload + 2);
+    log_card_command(reader, request[1], request + 2, size - 2, payload + 2, replySize);
     size_t length;
     if (replySize < 0) {
         log_debug(plfJvs, "H055: unsupported command %02x (%zu bytes)", request[1], size);
@@ -425,7 +566,7 @@ static int reader_close(int fd)
     return 0;
 }
 
-void h055_attach(bool includeDispenserReader)
+void h055_attach(bool includeMainReader, bool includeDispenserReader)
 {
     static struct {
         char *path;
@@ -435,8 +576,13 @@ void h055_attach(bool includeDispenserReader)
         [H055_MAIN_READER] = {.path = "/dev/ttyS3", .type = DEVICE_TYPE_SERIAL3},
         [H055_DISPENSER_READER] = {.path = "/dev/ttyS1", .type = DEVICE_TYPE_SERIAL1},
     };
-    const size_t count = includeDispenserReader ? sizeof(readers) / sizeof(readers[0]) : 1;
-    for (size_t i = 0; i < count; ++i) {
+    const bool included[] = {
+        [H055_MAIN_READER] = includeMainReader,
+        [H055_DISPENSER_READER] = includeDispenserReader,
+    };
+    for (size_t i = 0; i < sizeof(readers) / sizeof(readers[0]); ++i) {
+        if (!included[i])
+            continue;
         readers[i].state = (H055Reader){.place = (H055ReaderPlace)i};
         DeviceDescriptor device = {
             .fd = -1,

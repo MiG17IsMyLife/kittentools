@@ -28,6 +28,8 @@ static const char fileNameStart[] = "banapassport";
 static const char fileNameEnd[] = ".ini";
 static const char uidName[] = "uid";
 static const char accessCodeName[] = "access_code";
+static const char manufacturerDataName[] = "manufacturer_data";
+static const char sakName[] = "sak";
 
 /* ucBngKey in the game. A real card opened with it (2026-12-08). */
 const uint8_t Wmmt4CardKeyA[WMMT4_CARD_SECTOR_KEY_SIZE] = {0x60, 0x90, 0xd0, 0x06, 0x32, 0xf5};
@@ -257,12 +259,17 @@ const char *wmmt4_card_refusal(const Wmmt4CardTables *tables, const Wmmt4Card *c
 }
 
 /* The last 8 bytes of block 0. On a real card the chip maker writes them and
- * they differ from card to card; both real cards read on 2026-12-08 end with
- * 11. A card file does not hold them, so they are worked out from the card's
- * two values to stay the same each time the card is shown. Apart from the
- * last byte they are not real values (a guess; the game does not use them). */
+ * they differ from card to card; the real cards read on 2026-12-08 and
+ * 2026-12-15 end with 11. A card file without manufacturer_data gets bytes
+ * worked out from its two values, the same each time the card is shown.
+ * Apart from the last byte they are not real values (a guess; the game does
+ * not use them). */
 static void maker_bytes(const Wmmt4Card *card, uint8_t bytes[8])
 {
+    if (card->hasManufacturerData) {
+        memcpy(bytes, card->manufacturerData, WMMT4_CARD_MANUFACTURER_DATA_SIZE);
+        return;
+    }
     uint64_t mixed = 0xcbf29ce484222325ULL; /* FNV-1a */
     for (int i = 0; i < WMMT4_CARD_UID_SIZE; ++i)
         mixed = (mixed ^ card->uid[i]) * 0x100000001b3ULL;
@@ -349,6 +356,47 @@ const char *wmmt4_card_sector(const Wmmt4CardTables *tables, const Wmmt4Card *ca
     return NULL;
 }
 
+const char *wmmt4_card_from_sector(const Wmmt4CardTables *tables, const Wmmt4CardSector *read, uint8_t sak,
+                                   Wmmt4Card *card)
+{
+    const uint8_t *block = read->blocks[1];
+    if (block[0] != 0x00 || block[1] != 0x02 || memcmp(block + 2, "NBGIC", 5) != 0 || block[7] < '0' ||
+        block[7] > '9')
+        return "block 1 does not start with 00 02 NBGIC and a version";
+    const unsigned version = (unsigned)(block[7] - '0');
+    if (!version_is_read(version))
+        return "WMMT4 does not read this version of card";
+
+    uint8_t secret[WMMT4_BLOWFISH_BLOCK_SIZE];
+    memcpy(secret, block + 8, sizeof(secret));
+    Wmmt4Blowfish cipher;
+    wmmt4_blowfish_init(&cipher, tables->keys[version], WMMT4_CARD_KEY_SIZE);
+    wmmt4_blowfish_decrypt(&cipher, secret);
+    const bool secretUsable = xor_of_bytes(secret, 7) == secret[7] && secret[4] == 0 && secret[5] == 0 &&
+                              secret[6] == 0;
+    const uint32_t cardId = little_endian(secret);
+    if (!secretUsable)
+        return "the enciphered bytes of block 1 do not check out";
+
+    memcpy(card->uid, read->blocks[0], WMMT4_CARD_UID_SIZE);
+    memcpy(card->manufacturerData, read->blocks[0] + 8, WMMT4_CARD_MANUFACTURER_DATA_SIZE);
+    card->hasManufacturerData = true;
+    card->sak = sak;
+    if (!wmmt4_card_access_code(tables, version, cardId, card->accessCode))
+        return "no access code can be made from the card ID";
+
+    Wmmt4CardSector made;
+    const char *refusal = wmmt4_card_sector(tables, card, &made);
+    if (refusal)
+        return refusal;
+    const bool same = memcmp(made.blocks, read->blocks, 3 * WMMT4_CARD_BLOCK_SIZE) == 0 &&
+                      memcmp(made.blocks[3] + WMMT4_CARD_SECTOR_KEY_SIZE, read->blocks[3] + WMMT4_CARD_SECTOR_KEY_SIZE,
+                             WMMT4_CARD_BLOCK_SIZE - WMMT4_CARD_SECTOR_KEY_SIZE) == 0;
+    if (!same)
+        return "a card file would not give the same sector 0";
+    return NULL;
+}
+
 /* ---- A new card ---- */
 
 static bool uid_is_used(const Wmmt4CardFolder *others, const uint8_t *uid)
@@ -384,6 +432,18 @@ void wmmt4_card_issue(const Wmmt4CardTables *tables, Wmmt4CardRandom random,
         usable = wmmt4_card_access_code(tables, WMMT4_CARD_ISSUED_VERSION, random(), card->accessCode) &&
                  !access_code_is_used(others, card->accessCode);
     } while (!usable);
+
+    /* Random but for the last byte, which is 11 on every real card read (the
+     * rest is a guess). */
+    uint32_t low = random();
+    uint32_t high = random();
+    for (int i = 0; i < 4; ++i)
+        card->manufacturerData[i] = (uint8_t)(low >> (8 * i));
+    for (int i = 0; i < 3; ++i)
+        card->manufacturerData[4 + i] = (uint8_t)(high >> (8 * i));
+    card->manufacturerData[7] = 0x11;
+    card->hasManufacturerData = true;
+    card->sak = WMMT4_CARD_SAK_MIFARE_1K;
 }
 
 /* ---- The card file ---- */
@@ -403,18 +463,49 @@ static bool is_blank(char letter)
     return letter == ' ' || letter == '\t' || letter == '\r';
 }
 
-static const char *parse_uid(const char *value, size_t size, Wmmt4Card *card)
+static bool parse_hex(const char *value, size_t size, uint8_t *bytes, size_t count)
 {
-    if (size != WMMT4_CARD_UID_SIZE * 2)
-        return "uid is not 8 hexadecimal digits";
-    for (int i = 0; i < WMMT4_CARD_UID_SIZE; ++i) {
+    if (size != count * 2)
+        return false;
+    for (size_t i = 0; i < count; ++i) {
         int high = hex_value(value[i * 2]);
         int low = hex_value(value[i * 2 + 1]);
         if (high < 0 || low < 0)
-            return "uid is not 8 hexadecimal digits";
-        card->uid[i] = (uint8_t)(high << 4 | low);
+            return false;
+        bytes[i] = (uint8_t)(high << 4 | low);
     }
+    return true;
+}
+
+static const char *parse_uid(const char *value, size_t size, Wmmt4Card *card)
+{
+    if (!parse_hex(value, size, card->uid, WMMT4_CARD_UID_SIZE))
+        return "uid is not 8 hexadecimal digits";
     return NULL;
+}
+
+static const char *parse_manufacturer_data(const char *value, size_t size, Wmmt4Card *card)
+{
+    if (!parse_hex(value, size, card->manufacturerData, WMMT4_CARD_MANUFACTURER_DATA_SIZE))
+        return "manufacturer_data is not 16 hexadecimal digits";
+    card->hasManufacturerData = true;
+    return NULL;
+}
+
+static const char *parse_sak(const char *value, size_t size, Wmmt4Card *card)
+{
+    uint8_t sak;
+    if (!parse_hex(value, size, &sak, 1))
+        return "sak is not 2 hexadecimal digits";
+    if (sak != WMMT4_CARD_SAK_MIFARE_1K && sak != WMMT4_CARD_SAK_88)
+        return "sak is neither 08 nor 88";
+    card->sak = sak;
+    return NULL;
+}
+
+static bool is_name(const char *text, size_t size, const char *name)
+{
+    return size == strlen(name) && memcmp(text, name, size) == 0;
 }
 
 static const char *parse_access_code(const char *value, size_t size, Wmmt4Card *card)
@@ -430,6 +521,9 @@ const char *wmmt4_card_parse(const char *text, Wmmt4Card *card)
 {
     bool hasUid = false;
     bool hasAccessCode = false;
+    bool hasSak = false;
+    card->hasManufacturerData = false;
+    card->sak = WMMT4_CARD_SAK_MIFARE_1K;
     if (strncmp(text, "\xef\xbb\xbf", 3) == 0) /* a byte order mark some editors add */
         text += 3;
 
@@ -460,18 +554,27 @@ const char *wmmt4_card_parse(const char *text, Wmmt4Card *card)
         size_t valueSize = (size_t)(end - value);
 
         const char *refusal;
-        if (nameSize == strlen(uidName) && memcmp(text, uidName, nameSize) == 0) {
+        if (is_name(text, nameSize, uidName)) {
             if (hasUid)
                 return "the card file has uid twice";
             hasUid = true;
             refusal = parse_uid(value, valueSize, card);
-        } else if (nameSize == strlen(accessCodeName) && memcmp(text, accessCodeName, nameSize) == 0) {
+        } else if (is_name(text, nameSize, accessCodeName)) {
             if (hasAccessCode)
                 return "the card file has access_code twice";
             hasAccessCode = true;
             refusal = parse_access_code(value, valueSize, card);
+        } else if (is_name(text, nameSize, manufacturerDataName)) {
+            if (card->hasManufacturerData)
+                return "the card file has manufacturer_data twice";
+            refusal = parse_manufacturer_data(value, valueSize, card);
+        } else if (is_name(text, nameSize, sakName)) {
+            if (hasSak)
+                return "the card file has sak twice";
+            hasSak = true;
+            refusal = parse_sak(value, valueSize, card);
         } else {
-            return "the card file has a line that is neither uid nor access_code";
+            return "the card file has a line that is not uid, access_code, manufacturer_data or sak";
         }
         if (refusal)
             return refusal;
@@ -487,8 +590,16 @@ const char *wmmt4_card_parse(const char *text, Wmmt4Card *card)
 
 void wmmt4_card_format(const Wmmt4Card *card, char *text, size_t size)
 {
-    snprintf(text, size, "%s=%02X%02X%02X%02X\n%s=%s\n", uidName, card->uid[0], card->uid[1], card->uid[2],
-             card->uid[3], accessCodeName, card->accessCode);
+    int used = snprintf(text, size, "%s=%02X%02X%02X%02X\n%s=%s\n", uidName, card->uid[0], card->uid[1],
+                        card->uid[2], card->uid[3], accessCodeName, card->accessCode);
+    if (card->hasManufacturerData && used >= 0 && (size_t)used < size) {
+        const uint8_t *data = card->manufacturerData;
+        used += snprintf(text + used, size - (size_t)used, "%s=%02X%02X%02X%02X%02X%02X%02X%02X\n",
+                         manufacturerDataName, data[0], data[1], data[2], data[3], data[4], data[5], data[6],
+                         data[7]);
+    }
+    if (used >= 0 && (size_t)used < size)
+        snprintf(text + used, size - (size_t)used, "%s=%02X\n", sakName, card->sak);
 }
 
 bool wmmt4_card_file_number(const char *name, unsigned *number)

@@ -18,7 +18,14 @@ enum {
     WMMT4_CARD_BLOCKS = 4,
     WMMT4_CARD_SECTOR_KEY_SIZE = 6,
     WMMT4_CARD_ACCESS_CODE_SIZE = 20,
+    WMMT4_CARD_MANUFACTURER_DATA_SIZE = 8,
     WMMT4_CARD_FILE_NAME_SIZE = 32,
+};
+
+/* SAK values seen on real Banapassport cards (2026-12-15). */
+enum {
+    WMMT4_CARD_SAK_MIFARE_1K = 0x08,
+    WMMT4_CARD_SAK_88 = 0x88,
 };
 
 /* One entry of the game's access code table. */
@@ -40,6 +47,9 @@ typedef struct {
 typedef struct {
     uint8_t uid[WMMT4_CARD_UID_SIZE];
     char accessCode[WMMT4_CARD_ACCESS_CODE_SIZE + 1];
+    bool hasManufacturerData;
+    uint8_t manufacturerData[WMMT4_CARD_MANUFACTURER_DATA_SIZE]; /* block 0, bytes 8-15 */
+    uint8_t sak;
 } Wmmt4Card;
 
 /* Sector 0, the only sector the game reads. Block 3 holds key A as the card
@@ -76,13 +86,18 @@ const char *wmmt4_card_id(const Wmmt4CardTables *tables, const char *accessCode,
 
 const char *wmmt4_card_refusal(const Wmmt4CardTables *tables, const Wmmt4Card *card);
 const char *wmmt4_card_sector(const Wmmt4CardTables *tables, const Wmmt4Card *card, Wmmt4CardSector *sector);
+/* The card file of a real card, from the sector 0 a reader gave (key A read as
+ * zeros). Refused unless the file gives the same sector 0 back. */
+const char *wmmt4_card_from_sector(const Wmmt4CardTables *tables, const Wmmt4CardSector *read, uint8_t sak,
+                                   Wmmt4Card *card);
 
 /* A card for the dispenser: version 0, a UID and an access code that no card
- * in others has. */
+ * in others has, SAK 08, and manufacturer data that stays with the card. */
 void wmmt4_card_issue(const Wmmt4CardTables *tables, Wmmt4CardRandom random,
                       const Wmmt4CardFolder *others, Wmmt4Card *card);
 
-/* The two lines of a card file. */
+/* The lines of a card file: uid and access_code, then manufacturer_data and
+ * sak when the card has them (sak 08 when the line is missing). */
 const char *wmmt4_card_parse(const char *text, Wmmt4Card *card);
 void wmmt4_card_format(const Wmmt4Card *card, char *text, size_t size);
 
