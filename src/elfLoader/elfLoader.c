@@ -507,6 +507,48 @@ static ElfLoader *load_guest_library_image(const char *path, const void *data, s
     return lib;
 }
 
+#ifndef KITTEN_EMBED_ES1_LIBS
+/* Placing a 32-bit libcurl.dll in libso opts in to host networking when
+ * no guest libcurl is available. Only expose the C API used by WMN4r. */
+static bool load_host_curl(void)
+{
+    static const char *const names[] = {
+        "curl_global_init", "curl_global_cleanup", "curl_easy_init", "curl_easy_cleanup",
+        "curl_easy_setopt", "curl_easy_perform", "curl_easy_getinfo",
+    };
+    char path[MAX_PATH], absolute[MAX_PATH];
+    int length = snprintf(path, sizeof(path), "%s\\libcurl.dll", g_GuestLibDir);
+    if (!g_GuestLibDirSet || length < 0 || length >= (int)sizeof(path) || !is_usable_file(path))
+        return false;
+    DWORD size = GetFullPathNameA(path, sizeof(absolute), absolute, NULL);
+    if (!size || size >= sizeof(absolute))
+        return false;
+
+    HMODULE dll = LoadLibraryExA(absolute, NULL, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!dll)
+    {
+        log_error(plfELFLoader, "Cannot load %s (Windows error %lu)", absolute, GetLastError());
+        return false;
+    }
+    FARPROC functions[ARRAYSIZE(names)];
+    for (size_t i = 0; i < ARRAYSIZE(names); ++i)
+    {
+        functions[i] = GetProcAddress(dll, names[i]);
+        if (!functions[i])
+        {
+            log_error(plfELFLoader, "%s does not export %s", absolute, names[i]);
+            FreeLibrary(dll);
+            return false;
+        }
+    }
+    for (size_t i = 0; i < ARRAYSIZE(names); ++i)
+        symres_register_native_symbol(names[i], (void *)(uintptr_t)functions[i]);
+    symres_register_library("libcurl.so.4", NULL);
+    log_info(plfELFLoader, "Using host networking via %s for libcurl.so.4", absolute);
+    return true;
+}
+#endif
+
 static bool load_guest_library(const char *name)
 {
     char path[MAX_PATH];
@@ -547,7 +589,7 @@ static bool load_guest_library(const char *name)
     snprintf(path, sizeof(path), "kitten.exe:%s", name);
     return load_guest_library_image(path, data, size) != NULL;
 #else
-    return false;
+    return strcmp(name, "libcurl.so.4") == 0 && load_host_curl();
 #endif
 }
 
