@@ -12,6 +12,7 @@
 #include "wmmt4Network.h"
 #include "wmmt4Config.h"
 #include "wmmt4Terminal.h"
+#include "wmmt4Version.h"
 #include "hooks/network.h"
 #include "log/log.h"
 
@@ -128,7 +129,7 @@ static void configure_auth_dns(void)
 {
     static const char *const hosts[] = {
         "nbgi.loc", "tenporouter.loc", "bbrouter.loc", "mobirouter.loc",
-        "naominet.jp", "v388-front.mucha-prd.nbgi-amnet.jp",
+        "naominet.jp", "v388-front.mucha-prd.nbgi-amnet.jp", "v388-front.mucha-prd.bandainamcogames.cn"
     };
     const char *server = Wmmt4Config.auth_server;
     struct in_addr address;
@@ -152,16 +153,21 @@ static void configure_auth_dns(void)
     log_info(plfNetwork, "WMMT4: authentication and router DNS target %s", server);
 }
 
-static bool install_network_hooks(void)
+static bool install_network_hooks(const wmmt4Version *version)
 {
+    const bool isJP = version->client == WMMT4_JPN;
+    const uintptr_t UPDATE_INTERFACE_ADDRESS = isJP ? 0x0821d4f0 : 0x0821D4F0;
+    const uintptr_t UPDATE_CHECKS_ADDRESS = isJP ? 0x080aa7d0 : 0x080AA7D0;
+    const uintptr_t CHECK_LOCAL_CABLE_ADDRESS = isJP ? 0x080a7810 : 0x080a7810;
+
     static const struct {
         uintptr_t address;
         void *replacement;
         uint8_t signature[12];
     } hooks[] = {
-        {0x0821d4f0, update_interface, {0x55, 0x89, 0xe5, 0x57, 0x56, 0x53, 0x81, 0xec, 0x6c, 0x24, 0x00, 0x00}},
-        {0x080aa7d0, update_checks, {0x55, 0x89, 0xe5, 0x83, 0xec, 0x18, 0xe8, 0x85, 0xb4, 0xff, 0xff, 0x8b}},
-        {0x080a7810, check_local_cable, {0x55, 0x89, 0xe5, 0x57, 0x56, 0x53, 0x83, 0xec, 0x7c, 0x8b, 0x75, 0x08}},
+        {UPDATE_INTERFACE_ADDRESS, update_interface, {0x55, 0x89, 0xe5, 0x57, 0x56, 0x53, 0x81, 0xec, 0x6c, 0x24, 0x00, 0x00}},
+        {UPDATE_CHECKS_ADDRESS, update_checks, {0x55, 0x89, 0xe5, 0x83, 0xec, 0x18, 0xe8, 0x85, 0xb4, 0xff, 0xff, 0x8b}},
+        {CHECK_LOCAL_CABLE_ADDRESS, check_local_cable, {0x55, 0x89, 0xe5, 0x57, 0x56, 0x53, 0x83, 0xec, 0x7c, 0x8b, 0x75, 0x08}},
     };
     for (size_t i = 0; i < sizeof(hooks) / sizeof(hooks[0]); ++i) {
         const void *entry = (const void *)hooks[i].address;
@@ -194,9 +200,12 @@ static uint32_t terminal_loopback(void)
     return INADDR_LOOPBACK;
 }
 
-void wmmt4_jp_network_install(void)
+void wmmt4_network_install(const wmmt4Version *version)
 {
-    if (!install_network_hooks())
+    if (version->client != WMMT4_JPN && version->client != WMMT4_CHN)
+        return;
+
+    if (!install_network_hooks(version))
         return;
 
     /* Only a drive has a terminal emulator beside it. */

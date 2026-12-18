@@ -23,12 +23,32 @@
 #include "../h055.h"
 #include "../str3.h"
 #include "wmmt4CardReader.h"
+#include "wmmt4Gzip.h"
 #include "wmmt4Hasp.h"
 #include "wmmt4Config.h"
 #include "wmmt4Input.h"
 #include "wmmt4Network.h"
 #include "wmmt4Touch.h"
+#include "wmmt4Version.h"
 #include "log/log.h"
+
+// WMMT4 Version
+static const wmmt4Version wmmt4_version[] = {
+    { 0x5031E0DB, "Wangan Midnight Maximum Tune 4 (JPN) Rev. 1.10.18", WMMT4_JPN }, /* Maximum Tune 4 JP 1.10.18 */
+    { 0x13BE9652, "Wangan Midnight Maximum Tune 4 (CHN) Rev. 1.03.22", WMMT4_CHN }  /* Maximum Tune 4 CN 1.03.22 */
+};
+
+// WMMT4 Get Version
+const wmmt4Version *wmmt4_get_version(uint32_t crc)
+{
+    for (size_t i = 0; i < sizeof(wmmt4_version) / sizeof(wmmt4_version[0]); i++)
+    {
+        if (wmmt4_version[i].crc == crc)
+            return &wmmt4_version[i];
+    }
+
+    return NULL;
+}
 
 static void trace_guest_startup(int type, const char *format, ...)
 {
@@ -65,13 +85,18 @@ static int wmmt4_system(const char *command)
     return es1_register_publisher_key(&publisher) ? 0 : 1 << 8;
 }
 
-static void wmmt4_jp_prepatch(uint32_t crc)
+static void wmmt4_prepatch(uint32_t crc)
 {
     (void)crc;
+    const wmmt4Version *version = wmmt4_get_version(crc);
+
     log_warn(plfMisc, "  KittenTools By Project Sasayaki");
-    log_warn(plfMisc, "  GAME:             Wangan Midnight Maximum Tune 4 (JPN) Rev. 1.10.18");
+    log_warn(plfMisc, "  GAME:             %s", version->name); // Print game name
     log_warn(plfMisc, "  GAME ID:          SBWJ");
     log_warn(plfMisc, "  GPU:              %s", getGPUVendorName());
+
+    if (version->client == WMMT4_CHN) 
+        log_warn(plfMisc, "  WMMT4 CHN Support By Shiroi Kitsu");
 
     wmmt4_log_cabinet_mode();
     bool terminal = wmmt4_is_terminal();
@@ -84,6 +109,7 @@ static void wmmt4_jp_prepatch(uint32_t crc)
     };
     es1_prepare_storage(storage, sizeof(storage) / sizeof(storage[0]));
     es1_prepare_runtime();
+    wmmt4_gzip_install(version);
     es1_enable_monitor(wmmt4_system);
     es1_map_ca_store();
     initFpsLimiter(60, 1, false);
@@ -96,8 +122,10 @@ static void wmmt4_jp_prepatch(uint32_t crc)
     es1_audio_install();
     if (!terminal)
         str3_attach();
-    wmmt4_jp_hasp_install();
-    wmmt4_jp_network_install();
+
+    wmmt4_hasp_install(version);
+    wmmt4_network_install(version);
+
     if (getenv("KITTEN_WMMT4_TRACE")) {
         MH_STATUS status = MH_CreateHook((void *)0x0809ddb0, trace_guest_startup, NULL);
         if (status != MH_OK)
@@ -107,9 +135,9 @@ static void wmmt4_jp_prepatch(uint32_t crc)
         wmmt4_touch_install();
 }
 
-static bool is_wmmt4_jp(uint32_t crc)
+static bool is_wmmt4(uint32_t crc)
 {
-    return crc == 0x5031E0DB; /* Maximum Tune 4 JP 1.10.18 */
+    return wmmt4_get_version(crc) != NULL;
 }
 
 static void tuning_card_reader_settings(NamcoCardReaderSettings *settings)
@@ -190,13 +218,14 @@ static void wmmt4_init(void)
     }
 }
 
-static const GameModule WMMT4_JP_Module = {
-    .name = "WMMT4 JP",
-    .detect = is_wmmt4_jp,
+static const GameModule WMMT4_Module = {
+    .name = "WMMT4",
+    .detect = is_wmmt4,
     .init = wmmt4_init,
-    .prepatch = wmmt4_jp_prepatch,
+    .prepatch = wmmt4_prepatch,
+    .sharedConfig = CONFIG_GROUP_NETWORK,
     .config = &Wmmt4ConfigTable,
     .legacyConfigPath = "kitten/wmmt4.ini",
 };
 
-MODULE_REGISTER(WMMT4_JP_Module);
+MODULE_REGISTER(WMMT4_Module);

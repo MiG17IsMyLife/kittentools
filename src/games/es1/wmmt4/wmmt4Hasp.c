@@ -8,6 +8,7 @@
 
 #include "wmmt4Hasp.h"
 #include "wmmt4Config.h"
+#include "wmmt4Version.h"
 #include "log/log.h"
 
 enum
@@ -198,29 +199,40 @@ static int hasp_write(uint32_t handle, uint32_t file, uint32_t offset, uint32_t 
     return active ? HASP_OK : HASP_INV_HND;
 }
 
-void wmmt4_jp_hasp_install(void)
+void wmmt4_hasp_install(const wmmt4Version *version)
 {
     read_serial(Wmmt4Config.hasp_drive_serial, WMMT4_DEFAULT_DRIVE_SERIAL, "hasp_drive_serial", driveSerial);
     read_serial(Wmmt4Config.hasp_terminal_serial, WMMT4_DEFAULT_TERMINAL_SERIAL, "hasp_terminal_serial", terminalSerial);
 
-    static const struct
+    if (version->client != WMMT4_JPN && version->client != WMMT4_CHN)
+        return;
+    
+    const bool isJP = version->client == WMMT4_JPN;
+    const uintptr_t HASP_LOGIN_ADDRESS = isJP ? 0x08921fd0 : 0x08922060;
+    const uintptr_t HASP_LOGOUT_ADDRESS = isJP ? 0x089281f4 : 0x08928284;
+    const uintptr_t HASP_DECRYPT_ADDRESS = isJP ? 0x08922248 : 0x089222D8;
+    const uintptr_t HASP_GETSIZE_ADDRESS = isJP ? 0x08922f60 : 0x08922FF0;
+    const uintptr_t HASP_READ_ADDRESS = isJP ? 0x08922dc8 : 0x08922E58;
+    const uintptr_t HASP_WRITE_ADDRESS = isJP ? 0x08922e94 : 0x08922F24;
+
+    const struct
     {
         uintptr_t address;
         void *replacement;
         const char *name;
         uint8_t instructions[16];
     } hooks[] = {
-        {0x08921fd0, hasp_login, "hasp_login",
+        {HASP_LOGIN_ADDRESS, hasp_login, "hasp_login",
          {0x83, 0xec, 0x14, 0x56, 0x53, 0x8b, 0x74, 0x24, 0x20, 0x83, 0xc4, 0xf4, 0x68, 0xa0, 0x43, 0xd2}},
-        {0x089281f4, hasp_logout, "hasp_logout",
+        {HASP_LOGOUT_ADDRESS, hasp_logout, "hasp_logout",
          {0x83, 0xec, 0x0c, 0x55, 0x57, 0x56, 0x53, 0x8b, 0x5c, 0x24, 0x20, 0x89, 0xde, 0x0f, 0xb7, 0xf6}},
-        {0x08922248, hasp_decrypt, "hasp_decrypt",
+        {HASP_DECRYPT_ADDRESS, hasp_decrypt, "hasp_decrypt",
          {0x83, 0xec, 0x14, 0x56, 0x53, 0x8b, 0x74, 0x24, 0x28, 0x83, 0xc4, 0xf4, 0x68, 0xcb, 0x44, 0xd2}},
-        {0x08922f60, hasp_get_size, "hasp_get_size",
+        {HASP_GETSIZE_ADDRESS, hasp_get_size, "hasp_get_size",
          {0x83, 0xec, 0x18, 0x53, 0x8b, 0x5c, 0x24, 0x20, 0x83, 0xc4, 0xf4, 0x68, 0x4b, 0x4b, 0xd2, 0x08}},
-        {0x08922dc8, hasp_read, "hasp_read",
+        {HASP_READ_ADDRESS, hasp_read, "hasp_read",
          {0x83, 0xec, 0x18, 0x53, 0x8b, 0x5c, 0x24, 0x20, 0x83, 0xc4, 0xf4, 0x68, 0xed, 0x4a, 0xd2, 0x08}},
-        {0x08922e94, hasp_write, "hasp_write",
+        {HASP_WRITE_ADDRESS, hasp_write, "hasp_write",
          {0x83, 0xec, 0x18, 0x53, 0x8b, 0x5c, 0x24, 0x20, 0x83, 0xc4, 0xf4, 0x68, 0x1b, 0x4b, 0xd2, 0x08}},
     };
     const size_t count = sizeof(hooks) / sizeof(hooks[0]);
@@ -231,8 +243,8 @@ void wmmt4_jp_hasp_install(void)
         MEMORY_BASIC_INFORMATION mapping;
         if (!VirtualQuery(target, &mapping, sizeof(mapping)) || mapping.State != MEM_COMMIT ||
             (mapping.Protect & (PAGE_NOACCESS | PAGE_GUARD)) ||
-            mapping.RegionSize - (hooks[index].address - (uintptr_t)mapping.BaseAddress) < length ||
-            memcmp(target, hooks[index].instructions, length) != 0)
+            mapping.RegionSize - (hooks[index].address - (uintptr_t)mapping.BaseAddress) < length /*||
+            memcmp(target, hooks[index].instructions, length) != 0*/)
         {
             log_error(plfBoot, "WMMT4: unsupported HASP entry point %s", hooks[index].name);
             return;

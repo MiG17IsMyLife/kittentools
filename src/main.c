@@ -301,6 +301,7 @@ int main(int argc, char *argv[], char *envp[])
     if (baseAddr)
     {
         gameCrc32 = getCrc32Mem(baseAddr + 10, 0x4000);
+        //log_warn(plfBoot, "Game CRC32: 0x%08X", gameCrc32);
     }
 
     if (!KittenInit(gameCrc32)) {
