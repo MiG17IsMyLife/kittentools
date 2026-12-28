@@ -95,6 +95,20 @@ static FILE *g_stderr = NULL;
 
 static SystemCommandHandler g_systemHandler = NULL;
 
+/* glibc numbers locale categories differently from the Windows CRT.
+ * In particular, libstdc++ queries LC_ALL (6) before reading a float. */
+static char *hook_setlocale(int category, const char *name)
+{
+    static const int categories[] = {
+        LC_CTYPE, LC_NUMERIC, LC_TIME, LC_COLLATE, LC_MONETARY, -1, LC_ALL
+    };
+    if ((unsigned)category >= ARRAYSIZE(categories) || categories[category] < 0)
+        return NULL; /* The CRT has no LC_MESSAGES or glibc extension categories. */
+    if (name && strcmp(name, "POSIX") == 0)
+        name = "C";
+    return setlocale(categories[category], name);
+}
+
 void libc_set_system_handler(SystemCommandHandler handler)
 {
     g_systemHandler = handler;
@@ -152,7 +166,7 @@ void libcBridge_initBridges(void)
 
     symbol_register("__cxa_atexit", hook_cxa_atexit, NULL);
 
-    symbol_register("setlocale", setlocale, NULL);
+    symbol_register("setlocale", hook_setlocale, NULL);
 
     symbol_register("stdin", &g_stdin, NULL);
     symbol_register("stdout", &g_stdout, NULL);

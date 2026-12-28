@@ -8,6 +8,7 @@
 #include "wmmt4Hasp.h"
 #include "wmmt4Config.h"
 #include "../es1Hasp.h"
+#include "wmmt4Version.h"
 #include "log/log.h"
 
 enum
@@ -79,8 +80,21 @@ static const Es1HaspDongle wmmt4Key = {
     .format = format_key,
 };
 
-void wmmt4_jp_hasp_install(void)
+void wmmt4_hasp_install(const wmmt4Version *version)
 {
+    if (version->client != WMMT4_JPN && version->client != WMMT4_CHN)
+        return;
+    
+    // Left is JP, right is CN
+    const bool isJP = version->client == WMMT4_JPN;
+    const uintptr_t HASP_LOGIN_ADDRESS = isJP ? 0x08921fd0 : 0x08922060;
+    const uintptr_t HASP_LOGOUT_ADDRESS = isJP ? 0x08922070 : 0x08922100;
+    const uintptr_t HASP_ENCRYPT_ADDRESS = isJP ? 0x0892215c : 0x089221EC;
+    const uintptr_t HASP_DECRYPT_ADDRESS = isJP ? 0x08922248 : 0x089222D8;
+    const uintptr_t HASP_GETSIZE_ADDRESS = isJP ? 0x08922f60 : 0x08922FF0;
+    const uintptr_t HASP_READ_ADDRESS = isJP ? 0x08922dc8 : 0x08922E58;
+    const uintptr_t HASP_WRITE_ADDRESS = isJP ? 0x08922e94 : 0x08922F24;
+
     bool terminal = wmmt4_is_terminal();
     char serial[ES1_HASP_SERIAL_DIGITS];
     if (terminal)
@@ -88,16 +102,16 @@ void wmmt4_jp_hasp_install(void)
     else
         read_serial(Wmmt4Config.hasp_drive_serial, WMMT4_DEFAULT_DRIVE_SERIAL, "hasp_drive_serial", serial);
 
-    /* WMMT4 JP 1.10.18 */
-    static const Es1HaspApi api = {
-        .login = 0x08921fd0,
-        .logout = 0x08922070,
-        .encrypt = 0x0892215c,
-        .decrypt = 0x08922248,
-        .read = 0x08922dc8,
-        .write = 0x08922e94,
-        .getSize = 0x08922f60,
+    const Es1HaspApi api = {
+        .login = HASP_LOGIN_ADDRESS,
+        .logout = HASP_LOGOUT_ADDRESS,
+        .encrypt = HASP_ENCRYPT_ADDRESS,
+        .decrypt = HASP_DECRYPT_ADDRESS,
+        .read = HASP_READ_ADDRESS,
+        .write = HASP_WRITE_ADDRESS,
+        .getSize = HASP_GETSIZE_ADDRESS,
     };
+
     CreateDirectoryA("kitten", NULL);
     const Es1HaspSetup setup = {
         .dongle = &wmmt4Key,

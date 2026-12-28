@@ -1,3 +1,5 @@
 #pragma once
 
-void wmmt4_jp_network_install(void);
+#include "wmmt4Version.h"
+
+void wmmt4_network_install(const wmmt4Version *version);

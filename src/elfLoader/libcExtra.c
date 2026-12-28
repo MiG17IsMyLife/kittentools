@@ -1816,6 +1816,7 @@ void libcExtraBridge_initBridges(void)
     symbol_register("fabsf", kt_fabsf, NULL);
     symbol_register("floorf", floorf, NULL);
     symbol_register("strtof", strtof, NULL);
+    symbol_register("strtold", strtold, NULL);
     symbol_register("strtol", strtol, NULL);
     symbol_register("strtoul", strtoul, NULL);
     symbol_register("strtoll", strtoll, NULL);

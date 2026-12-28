@@ -2,6 +2,9 @@
 #include <windows.h>
 #include <winnt.h>
 #include <psapi.h>
+#ifndef KITTEN_EMBED_ES1_LIBS
+#include <curl/curl.h>
+#endif
 
 #include "elfLoader.h"
 #include "elf32.h"
@@ -507,6 +510,112 @@ static ElfLoader *load_guest_library_image(const char *path, const void *data, s
     return lib;
 }
 
+#ifndef KITTEN_EMBED_ES1_LIBS
+static CURLcode (*hostCurlPerform)(CURL *);
+static CURLcode (*hostCurlSetopt)(CURL *, CURLoption, ...);
+static CURLcode (*hostCurlGetinfo)(CURL *, CURLINFO, ...);
+static const char *(*hostCurlStrerror)(CURLcode);
+static struct curl_slist *hostCurlRoutes;
+
+/* The Windows DLL resolves names outside the guest getaddrinfo bridge.
+ * CONNECT_TO with both port fields empty matches any port and preserves
+ * the request's port, URL hostname, SNI and certificate checks.
+ * All handles borrow the same immutable entries for the process lifetime. */
+bool elf_host_curl_resolve(const char *host, const char *address)
+{
+    if (!hostCurlPerform)
+        return true;
+    size_t size = strlen(host) + strlen(address) + sizeof(":::");
+    struct curl_slist *route = malloc(sizeof(*route) + size);
+    if (!route)
+        return false;
+    route->data = (char *)(route + 1);
+    snprintf(route->data, size, "%s::%s:", host, address);
+    route->next = hostCurlRoutes;
+    hostCurlRoutes = route;
+    return true;
+}
+
+static CURLcode host_curl_perform(CURL *handle)
+{
+    if (!hostCurlRoutes)
+        return hostCurlPerform(handle);
+    CURLcode result = hostCurlSetopt(handle, CURLOPT_CONNECT_TO, hostCurlRoutes);
+    if (result != CURLE_OK)
+    {
+        log_error(plfNetwork, "Host curl: cannot apply configured DNS entries (curl %d)", result);
+        return result;
+    }
+    result = hostCurlPerform(handle);
+    char *ip = NULL;
+    long port = 0, status = 0, verify = 0;
+    hostCurlGetinfo(handle, CURLINFO_PRIMARY_IP, &ip);
+    hostCurlGetinfo(handle, CURLINFO_PRIMARY_PORT, &port);
+    hostCurlGetinfo(handle, CURLINFO_RESPONSE_CODE, &status);
+    hostCurlGetinfo(handle, CURLINFO_SSL_VERIFYRESULT, &verify);
+    const char *peer = ip && *ip ? ip : "unconnected";
+    if (result != CURLE_OK || status >= 400)
+    {
+        const char *reason = hostCurlStrerror ? hostCurlStrerror(result) : NULL;
+        log_warn(plfNetwork, "Host curl: peer %s:%ld, curl %d (%s), HTTP %ld, TLS verify %ld",
+                 peer, port, result, reason ? reason : "unknown", status, verify);
+    }
+    else
+        log_debug(plfNetwork, "Host curl: peer %s:%ld, curl %d, HTTP %ld, TLS verify %ld",
+                  peer, port, result, status, verify);
+    return result;
+}
+
+/* Placing a 32-bit libcurl.dll in libso opts in to host networking when
+ * no guest libcurl is available. Only expose the C API used by WMN4r. */
+static bool load_host_curl(void)
+{
+    static const char *const names[] = {
+        "curl_global_init", "curl_global_cleanup", "curl_easy_init", "curl_easy_cleanup",
+        "curl_easy_setopt", "curl_easy_perform", "curl_easy_getinfo",
+    };
+    char path[MAX_PATH], absolute[MAX_PATH];
+    int length = snprintf(path, sizeof(path), "%s\\libcurl.dll", g_GuestLibDir);
+    if (!g_GuestLibDirSet || length < 0 || length >= (int)sizeof(path) || !is_usable_file(path))
+        return false;
+    DWORD size = GetFullPathNameA(path, sizeof(absolute), absolute, NULL);
+    if (!size || size >= sizeof(absolute))
+        return false;
+
+    HMODULE dll = LoadLibraryExA(absolute, NULL, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!dll)
+    {
+        log_error(plfELFLoader, "Cannot load %s (Windows error %lu)", absolute, GetLastError());
+        return false;
+    }
+    FARPROC functions[ARRAYSIZE(names)];
+    for (size_t i = 0; i < ARRAYSIZE(names); ++i)
+    {
+        functions[i] = GetProcAddress(dll, names[i]);
+        if (!functions[i])
+        {
+            log_error(plfELFLoader, "%s does not export %s", absolute, names[i]);
+            FreeLibrary(dll);
+            return false;
+        }
+    }
+    hostCurlPerform = (void *)GetProcAddress(dll, "curl_easy_perform");
+    hostCurlSetopt = (void *)GetProcAddress(dll, "curl_easy_setopt");
+    hostCurlGetinfo = (void *)GetProcAddress(dll, "curl_easy_getinfo");
+    hostCurlStrerror = (void *)GetProcAddress(dll, "curl_easy_strerror");
+    for (size_t i = 0; i < ARRAYSIZE(names); ++i)
+    {
+        void *entry = (void *)(uintptr_t)functions[i];
+        if (!strcmp(names[i], "curl_easy_perform"))
+            entry = host_curl_perform;
+        symres_register_native_symbol(names[i], entry);
+    }
+    symres_register_library("libcurl.so.4", NULL);
+    log_info(plfELFLoader, "Using host networking via %s for libcurl.so.4", absolute);
+    return true;
+}
+#endif
+
 static bool load_guest_library(const char *name)
 {
     char path[MAX_PATH];
@@ -547,7 +656,7 @@ static bool load_guest_library(const char *name)
     snprintf(path, sizeof(path), "kitten.exe:%s", name);
     return load_guest_library_image(path, data, size) != NULL;
 #else
-    return false;
+    return strcmp(name, "libcurl.so.4") == 0 && load_host_curl();
 #endif
 }
 

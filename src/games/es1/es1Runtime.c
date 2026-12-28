@@ -1,11 +1,15 @@
 #define WIN32_LEAN_AND_MEAN
+#define _CRT_RAND_S
 #include <windows.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <io.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "es1Runtime.h"
+#include "devices/device.h"
 #include "elfLoader/elfLoader.h"
 #include "elfLoader/guestProcess.h"
 #include "elfLoader/libc.h"
@@ -15,8 +19,37 @@
 
 static SystemCommandHandler monitorCommand;
 
+/* Supply the guest TLS library with fresh OS randomness on every read. */
+static ssize_t read_random(int fd, void *buffer, size_t count)
+{
+    size_t done = 0;
+    while (done < count)
+    {
+        unsigned int value;
+        if (rand_s(&value) != 0)
+        {
+            errno = EIO;
+            return done ? (ssize_t)done : -1;
+        }
+        size_t n = count - done < sizeof(value) ? count - done : sizeof(value);
+        memcpy((unsigned char *)buffer + done, &value, n);
+        done += n;
+    }
+    return (ssize_t)done;
+}
+
 void es1_prepare_runtime(void)
 {
+    DeviceDescriptor randomDevice = {
+        .fd = -1,
+        .emulate = 1,
+        .mountPoint = "/dev/urandom",
+        .redirectPoint = "NUL",
+        .name = "Windows random source",
+        .read = read_random,
+    };
+    if (attachDevice(&randomDevice) != 0)
+        log_error(plfBoot, "ES1: unable to attach /dev/urandom");
     file_use_linux_binary_semantics(true);
     file_use_native_directories(true);
     graphics_use_window_thread();
