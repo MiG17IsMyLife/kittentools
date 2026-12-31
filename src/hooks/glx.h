@@ -110,6 +110,16 @@ typedef struct
 } XVisualInfo;
 
 
+/* A game's own handling of its window's picture; none by default. */
+typedef struct
+{
+    void (*makeCurrent)(bool window); /* window = false: a pbuffer */
+    void (*beforeSwap)(void);
+    void (*afterSwap)(void);
+} GlxPresentHooks;
+
+void glx_setPresentHooks(const GlxPresentHooks *hooks);
+
 XVisualInfo *hook_GlxChooseVisual(Display *dpy, int screen, int *attribList);
 GLXContext hook_GlxCreateContext(Display *dpy, XVisualInfo *vis, GLXContext shareList, bool direct);
 void hook_GlxDestroyContext(Display *dpy, GLXContext ctx);

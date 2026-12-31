@@ -31,6 +31,13 @@ void irOnSwap(GLuint);
 
 HWND g_pbufWindow = NULL;
 
+static const GlxPresentHooks *g_presentHooks;
+
+void glx_setPresentHooks(const GlxPresentHooks *hooks)
+{
+    g_presentHooks = hooks;
+}
+
 const char* getErrorString()
 {
     static char errorBuffer[256];
@@ -177,6 +184,9 @@ bool hook_GlxMakeContextCurrent(Display *dpy, GLXDrawable drawable, GLXDrawable 
         log_error(plfGUI, "glXMakeCurrent failed for window %p context %p: %s\n", (void *)target_window, (void *)ctx, getErrorString());
         return 0;
     }
+
+    if (g_presentHooks)
+        g_presentHooks->makeCurrent(target_window == g_Window);
 
     return 1;
 }
@@ -485,10 +495,14 @@ void hook_GlxSwapBuffers(Display *dpy, GLXDrawable drawable)
 
     irOnSwap(msGetSinkFBO()); /* guarantee the sink/composite FBO is scaled */
     msOnSwap();               /* resolve the sink FBO if the engine presented it dirty */
+    if (g_presentHooks)
+        g_presentHooks->beforeSwap();
     fpsLimiter();
     frameTimeLog_beforeSwap();
     SwapBuffers(g_WindowDC);
     frameTimeLog_afterSwap();
+    if (g_presentHooks)
+        g_presentHooks->afterSwap();
 }
 
 void hook_gluPerspective(double fovy, double aspect, double zNear, double zFar)
