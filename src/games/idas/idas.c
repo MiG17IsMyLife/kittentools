@@ -3,6 +3,7 @@
 #include <stddef.h>
 #include "idas.h"
 #include "idasCutscene.h"
+#include "idasFullscreen.h"
 #include "idasNetwork.h"
 #include "idasScreenshot.h"
 #include "../../log/log.h"
@@ -279,6 +280,7 @@ void init_idas_prepatch(uint32_t crc)
         }
 
         installIDASScreenshot();
+        installIDASFullscreen();
 
         if (crc == EXP20_SBTS_REVA_SERVERBOX)
             patchMachineCode(init->networkPatch.skipInitAddress.addr, init->networkPatch.skipInitAddress.newStr);
