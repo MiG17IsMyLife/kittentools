@@ -10,6 +10,7 @@
 #define SBML_REVB 0x606914be
 #define SBML_REVD 0xba380f8a
 #define SBML_REVG 0x6cb19701
+#define SBML_REVD_SERVERBOX 0x678F4320
 #define SBML_REVG_SERVERBOX 0x60496EEA
 
 #define SBQZ_REVA 0xb3183112
@@ -190,7 +191,8 @@ static const IDAS_InitialData SBML_REVD_Data = {
             .newStr2 = "6FBF",
             .newStr3 = "49BF"
         },
-        .InstoreSubnet = {0x08229283, 0x08339E77}
+        .InstoreSubnet = {0x08229283, 0x08339E77},
+        .serverBoxPort = 9876
     },
     .nonNVPatch = {
         .strglProgramParameters4fvNV = {
@@ -264,6 +266,23 @@ static const IDAS_InitialData SBML_REVG_Data = {
         .windowHeightAddr = 0x08DBDCEC,
         .timeAttackDrawAddr = 0x080AEF3C,
         .timeAttackRectangleAddr = 0x0837F472,
+    }
+};
+
+static const IDAS_InitialData SBML_REVD_ServerBox_Data = {
+    .gameID = "SBML",
+    .verName = "InitialD Arcade Stage 4 Server Box Rev D",
+    .fixResolution = {
+        .enabled = true,
+        .width = 640,
+        .height = 480,
+    },
+    .amDipswContextAddr = 0x08352E88,
+    .networkPatch = {
+        .skipWaitDHCP = {
+            .addr = 0x0807FA1B,
+            .newStr = "e9ec000000"
+        }
     }
 };
 
@@ -538,6 +557,7 @@ static const IDAS_VersionMap g_IDASVersions[] = {
     {SBML_REVB, &SBML_REVB_Data},
     {SBML_REVD, &SBML_REVD_Data},
     {SBML_REVG, &SBML_REVG_Data},
+    {SBML_REVD_SERVERBOX, &SBML_REVD_ServerBox_Data},
     {SBML_REVG_SERVERBOX, &SBML_REVG_ServerBox_Data},
     {SBNK_REVB, &SBNK_REVB_Data},
     {SBNK_REVC, &SBNK_REVC_Data},
