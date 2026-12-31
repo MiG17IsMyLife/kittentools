@@ -17,6 +17,7 @@ static int idas_bind(SOCKET s, const struct sockaddr *name, int namelen);
 static int idas_send(SOCKET s, const char *buf, int len, int flags);
 static int idas_sendto(SOCKET s, const char *buf, int len, int flags, const struct sockaddr *to, int tolen);
 static void ensure_source_ip(SOCKET s, const SOCKADDR_IN *dst);
+static uint32_t get_serverbox_bind_ip(void);
 static const netFunc idas_net_func = {
     .connect            = idas_connect,
     .bind               = idas_bind,
@@ -45,12 +46,22 @@ static void overrideSubnet(uintptr_t addr)
 /* ===================================================================== */
 /* Network function hooks for IDAS to redirect ServerBox network traffic */
 /* ===================================================================== */
+static uint16_t g_serverBoxPort;
+
 static int idas_connect(SOCKET s, const struct sockaddr *name, int namelen)
 {
     ensure_source_ip(s, (PSOCKADDR_IN)name);
 
     uint32_t addr = _byteswap_ulong(((SOCKADDR_IN*)name)->sin_addr.S_un.S_addr);
     USHORT port = _byteswap_ushort(((SOCKADDR_IN*)name)->sin_port);
+
+    if (!isServerBox() && g_serverBoxPort != 0 && get_serverbox_bind_ip() != 0 &&
+        ((const SOCKADDR_IN*)name)->sin_addr.s_addr == get_serverbox_bind_ip())
+    {
+        SOCKADDR_IN addr_in = *(const SOCKADDR_IN*)name;
+        addr_in.sin_port = htons(g_serverBoxPort);
+        return connect(s, (SOCKADDR*)&addr_in, sizeof(addr_in));
+    }
 
     if (!isServerBox() && Config.network.simulateNetwork)
     {
@@ -65,7 +76,7 @@ static int idas_connect(SOCKET s, const struct sockaddr *name, int namelen)
             uint32_t target = (subnet & net_mask) | (addr & ~net_mask);
             if (target == hostaddr) 
             {
-                USHORT new_port = port + 1;
+                USHORT new_port = (g_serverBoxPort != 0 ? g_serverBoxPort : port) + 1;
                 addr_in.sin_addr.s_addr = htonl(target);
                 addr_in.sin_port = htons(new_port);
 
@@ -301,6 +312,7 @@ bool init_idas_network(const struct _IDAS_InitialData *init)
     {
         serverBox = strstr(init->verName, "Server Box") != NULL;
         setServerBox(serverBox);
+        g_serverBoxPort = init->networkPatch.serverBoxPort;
 
         // Network patches
         patchMachineCode(init->networkPatch.SkipInitialization.addr,

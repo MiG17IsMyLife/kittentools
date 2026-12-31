@@ -63,6 +63,7 @@ typedef struct _IDAS_NetworkPatch {
     StrPatch NetworkInit;
     FuncPatch altrServer;
     bool assignsEth0Address; // seqInitPairLink sets eth0 to anIPAddr[seat] with amOsinfoModifyNetworkAdr
+    uint16_t serverBoxPort; // LOGIN_PORT of the ServerBox; set where the game connects to it with USERDB_SERVER_PORT_TCP
 } IDAS_NetworkPatch;
 
 typedef struct _IDAS_NonNVPatch {
@@ -237,7 +238,8 @@ static const IDAS_InitialData SBML_REVG_Data = {
             .addr = 0x082F6569, 
             .newStr = "eb60"
         },
-        .InstoreSubnet = {0x082423C8, 0x0836E17F}
+        .InstoreSubnet = {0x082423C8, 0x0836E17F},
+        .serverBoxPort = 10876
     },
     .nonNVPatch = {
         .strglProgramParameters4fvNV = {
