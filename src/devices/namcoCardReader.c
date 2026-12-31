@@ -123,7 +123,10 @@ static void card_path(const char *name, char *out, size_t outSize)
 
 static void default_card_path(void)
 {
-    card_path(Wmmt3Config.card_file ? Wmmt3Config.card_file : "card.bin", g_cardPath, sizeof(g_cardPath));
+    char name[MAX_PATH];
+    if (!config_read_string("wmmt3", "card_file", name, sizeof(name)))
+        snprintf(name, sizeof(name), "%s", Wmmt3Config.card_file ? Wmmt3Config.card_file : "card.bin");
+    card_path(name, g_cardPath, sizeof(g_cardPath));
 }
 
 static bool load_card(void)
