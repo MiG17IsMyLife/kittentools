@@ -110,6 +110,7 @@ file(GLOB SRC_FILES
     src/cmd.c
     src/audio/*.c
     src/audio/openal/*.c
+    src/audio/segaapi/*.c
     src/config/*.c
     src/graphics/*.c
     src/hooks/*.c
@@ -121,6 +122,11 @@ file(GLOB SRC_FILES
     src/elfLoader/pthread/*.c
     subprojects/glad/src/gl.c
 )
+list(FILTER SRC_FILES EXCLUDE REGEX "src/audio/libsegaapi\\.c$")
+
+# The mixer has to keep up with the audio device in unoptimized builds too.
+file(GLOB SEGAAPI_FILES src/audio/segaapi/*.c)
+set_source_files_properties(${SEGAAPI_FILES} PROPERTIES COMPILE_OPTIONS -O2)
 
 # Executable target
 add_executable(${PROJECT_NAME} ${SRC_FILES})
