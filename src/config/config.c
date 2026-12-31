@@ -230,6 +230,15 @@ bool config_read_string(const char *section, const char *name, char *out, size_t
     return request.found;
 }
 
+int config_default_int(const char *section, const char *name) {
+    for (size_t i = 0; i < g_table.count; i++) {
+        const ConfigItem *item = &g_table.items[i];
+        if (item->type == CONFIG_ITEM_INT && strcmp(item->section, section) == 0 && strcmp(item->name, name) == 0)
+            return item->defaultInt;
+    }
+    return 0;
+}
+
 static int parseSubnetConfig() {
     const char *subnet_str = Config.network.subnet;
     

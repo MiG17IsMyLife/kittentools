@@ -14,32 +14,47 @@ _Static_assert(offsetof(AM_SYSDATAwH_STATIC, m_Region) == 0x0E, "region offset")
 _Static_assert(offsetof(AM_SYSDATAwH_STATIC, m_strSerialId) == 0x0F, "serial offset");
 _Static_assert(sizeof(AM_SYSDATAwH_STATIC) == 0x20, "static size");
 
+// amCreditIsValidConfig in ID4 and ID5 gives the ranges
 typedef struct
 {
+    // 9-99
+    uint8_t MaxCredit;
+    // 1-99
+    uint8_t MaxService;
+    // 1-4
+    uint8_t Players;
     // 0 = Common, 1 = Individual
     uint8_t ChuteType;
     // 0 = Common, 1 = Individual
     uint8_t ServiceType;
+    uint8_t Rsv05;
+    // 0-1
+    uint8_t Preset;
     // 0 = Normal, 1 = Freeplay
     uint8_t Operation;
+    // 1-9
     uint8_t CoinRate[2];
+    // 0, 2-9
     uint8_t BonusAdder;
+    // 1-9
     uint8_t CreditRate;
+    // 1-9
     uint8_t Cost[8];
-    uint8_t Rsv0F;
+    uint8_t Rsv14[12];
 } AM_CREDIT_CONFIG, *PAM_CREDIT_CONFIG;
 
 typedef struct
 {
     uint32_t m_Crc;
     uint8_t Rsv04[28];
-    uint8_t Unk1;
-    uint8_t Unk2;
-    uint8_t Unk3;
-    uint8_t Rsv23[2];
     AM_CREDIT_CONFIG m_Config;
-    uint8_t Rsv35[11];
 } AM_SYSDATAwH_CREDIT, *PAM_SYSDATAwH_CREDIT;
+
+_Static_assert(sizeof(AM_CREDIT_CONFIG) == 0x20, "credit config size");
+_Static_assert(offsetof(AM_SYSDATAwH_CREDIT, m_Config) == 0x20, "credit config offset");
+_Static_assert(offsetof(AM_SYSDATAwH_CREDIT, m_Config.Operation) == 0x27, "operation offset");
+_Static_assert(offsetof(AM_SYSDATAwH_CREDIT, m_Config.Cost) == 0x2C, "cost offset");
+_Static_assert(sizeof(AM_SYSDATAwH_CREDIT) == 0x40, "credit size");
 
 
 typedef struct {

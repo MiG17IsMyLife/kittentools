@@ -262,6 +262,9 @@ int allocate_fd(SOCKET real_socket, int is_socket) {
 }
 
 void release_fd(int fd) {
+    if (fd < 0 || fd >= MAX_FD_SIZE)
+        return;
+
     EnterCriticalSection(&g_fd_cs);
     if (g_fd_map[fd].used) {
         if (g_fd_map[fd].is_socket) {
@@ -644,19 +647,34 @@ int hook_listen(int fd, int backlog)
 int hook_accept(int fd, struct sockaddr *addr, int *addrlen)
 {
     SOCKET s = fd_to_socket(fd);
-    int ret = 0;
+    SOCKET accepted = INVALID_SOCKET;
     if(g_netFunc.accept)
-        ret = g_netFunc.accept(s, addr, addrlen);
+        accepted = g_netFunc.accept(s, addr, addrlen);
     else
-        ret = accept(s, addr, addrlen);
+        accepted = accept(s, addr, addrlen);
 
-    if (ret == SOCKET_ERROR || ret == (int)INVALID_SOCKET)
+    if (accepted == INVALID_SOCKET)
     {
         errno = mapWSAErrorToErrno(WSAGetLastError());
         return -1;
     }
 
-    return (int)ret;
+    /* Winsock hands the listener's non-blocking mode down; Linux does not. */
+    u_long blocking = 0;
+    if (ioctlsocket(accepted, FIONBIO, &blocking) == SOCKET_ERROR)
+    {
+        errno = mapWSAErrorToErrno(WSAGetLastError());
+        closesocket(accepted);
+        return -1;
+    }
+
+    int acceptedFd = allocate_fd(accepted, 1);
+    if (acceptedFd < 0)
+    {
+        closesocket(accepted);
+        errno = EMFILE;
+    }
+    return acceptedFd;
 }
 
 int hook_recv(int fd, char *buf, int len, int flags)
@@ -811,8 +829,12 @@ int hook_getsockopt(int fd, int level, int optname, char *optval, int *optlen)
 
 int hook_net_close(int fd)
 {
-    SOCKET s = fd_to_socket(fd);
-    closesocket(s);
+    if (fd < 0)
+    {
+        errno = EBADF;
+        return -1;
+    }
+    /* Also reached for files and devices, which are not in the socket table. */
     release_fd(fd);
     return 0;
 }

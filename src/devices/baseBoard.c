@@ -1,3 +1,7 @@
+#include <errno.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
 #include <unistd.h>
 #include <winsock2.h>
 #include "../config/config.h"
@@ -20,23 +24,40 @@
 #define BC_CMD_SRAM_COPY_FROM 0x601
 #define BC_CMD_SRAM_COPY_TO 0x600
 
+#define SHARED_MEMORY_SIZE 0x80000
+
+#define TICKET_COUNT 128
+#define TICKET_SHIFT 24
+#define TICKET_COMMAND_MASK 0x00FFFFFF
+#define TICKET_DONE 0x80000000
+
+/* -EFAULT: basebd.ko's status for a ticket with no request behind it. */
+#define ACK_STATUS_OK 1
+#define ACK_STATUS_FAILED (-14)
+
+#define SYS_INFO_SIZE 0xF0
+#define SYS_INFO_SERIAL_OFFSET 0x60
+#define SYS_INFO_SERIAL_SIZE 16
+
 typedef struct
 {
     uint32_t cmd;
-    uint32_t srcAddress;
-    uint32_t srcSize;
-    uint32_t destAddress;
+    uint32_t args[7];
 } BC_REQ;
 
-BC_REQ jvsCommand = {0};
-
 typedef struct
 {
     uint32_t cmd;
-    uint32_t status;
-    uint32_t destAddress;
-    uint32_t destSize;
+    int32_t status;
+    uint32_t results[6];
 } BC_RET;
+
+typedef struct
+{
+    bool pending;
+    uint64_t lastUsed;
+    BC_RET reply;
+} Ticket;
 
 typedef struct
 {
@@ -52,15 +73,13 @@ typedef struct
     uint32_t size;
 } writeData_t;
 
-#define IO_BUFFER_SIZE 1024
-
 static FILE *sram = NULL;
 
-static uint8_t ioBuffer[IO_BUFFER_SIZE];
+static uint8_t sharedMemory[SHARED_MEMORY_SIZE];
+static uint32_t sharedMemoryPosition;
 
-static int jvsFileDescriptor = -1;
-static int jvsPacketSize = -1;
-
+static Ticket tickets[TICKET_COUNT];
+static uint64_t ticketClock;
 
 int initBaseboard()
 {
@@ -76,89 +95,165 @@ int initBaseboard()
     }
     fseek(sram, 0, SEEK_SET);
 
+    if (!Config.path.emulate_jvs)
+        log_error(plfJvs, "emulate_jvs is off, but a real JVS board is not supported: there will be no input");
+
     return 0;
+}
+
+static bool sharedMemoryContains(uint32_t address, size_t size)
+{
+    return address <= SHARED_MEMORY_SIZE && size <= SHARED_MEMORY_SIZE - address;
 }
 
 ssize_t baseboardRead(int fd, void *buf, size_t count)
 {
-    memcpy(buf, ioBuffer, count);
-    return count;
+    if (!sharedMemoryContains(sharedMemoryPosition, count))
+    {
+        log_error(plfBoot, "Baseboard read outside the shared memory: %X, %zu bytes", sharedMemoryPosition, count);
+        errno = EFAULT;
+        return -1;
+    }
+
+    memcpy(buf, sharedMemory + sharedMemoryPosition, count);
+    sharedMemoryPosition += (uint32_t)count;
+    return (ssize_t)count;
 }
 
 ssize_t baseboardWrite(int fd, const void *buf, size_t count)
 {
-    memcpy(ioBuffer, buf, count);
-    return count;
+    if (!sharedMemoryContains(sharedMemoryPosition, count))
+    {
+        log_error(plfBoot, "Baseboard write outside the shared memory: %X, %zu bytes", sharedMemoryPosition, count);
+        errno = EFAULT;
+        return -1;
+    }
+
+    memcpy(sharedMemory + sharedMemoryPosition, buf, count);
+    sharedMemoryPosition += (uint32_t)count;
+    return (ssize_t)count;
+}
+
+static bool updateJvs(const BC_REQ *req, BC_RET *reply)
+{
+    uint32_t sourceAddress = req->args[0];
+    uint32_t sourceSize = req->args[1];
+    uint32_t replyAddress = req->args[2];
+    uint32_t replyCapacity = req->args[3];
+
+    if (!Config.path.emulate_jvs)
+        return false;
+
+    if (sourceSize > sizeof(io.m_jvsInData) || !sharedMemoryContains(sourceAddress, sourceSize))
+    {
+        log_error(plfJvs, "Bad JVS request: address %X, %u bytes", sourceAddress, sourceSize);
+        return false;
+    }
+
+    int replySize = 0;
+    memcpy(io.m_jvsInData, sharedMemory + sourceAddress, sourceSize);
+    JvsHandle(&replySize);
+
+    if (replySize < 0 || replySize > JVS_MAX_PACKET_SIZE || (uint32_t)replySize > replyCapacity ||
+        !sharedMemoryContains(replyAddress, (size_t)replySize))
+    {
+        log_error(plfJvs, "JVS reply does not fit: address %X, %d of %u bytes", replyAddress, replySize, replyCapacity);
+        return false;
+    }
+
+    memcpy(sharedMemory + replyAddress, getOutputBuffer(), (size_t)replySize);
+    reply->results[0] = replyAddress;
+    reply->results[1] = (uint32_t)replySize;
+    return true;
+}
+
+/* Only the serial number is known; the other fields stay zero. */
+static bool writeSystemInfo(const BC_REQ *req)
+{
+    uint32_t address = req->args[0];
+    uint32_t capacity = req->args[1];
+
+    if (capacity < SYS_INFO_SIZE || !sharedMemoryContains(address, SYS_INFO_SIZE))
+    {
+        log_error(plfBoot, "Bad system info request: address %X, %u bytes", address, capacity);
+        return false;
+    }
+
+    uint8_t *info = sharedMemory + address;
+    memset(info, 0, SYS_INFO_SIZE);
+    memcpy(info + SYS_INFO_SERIAL_OFFSET, SERIAL_STRING, strnlen(SERIAL_STRING, SYS_INFO_SERIAL_SIZE));
+    return true;
+}
+
+static bool executeCommand(const BC_REQ *req, BC_RET *reply)
+{
+    switch (req->cmd & TICKET_COMMAND_MASK)
+    {
+        case BC_CMD_JVS_UPDATE:
+            return updateJvs(req, reply);
+
+        case BC_CMD_JVS_SENSE:
+            reply->results[0] = (uint32_t)getSenseLine();
+            return true;
+
+        case BC_CMD_SYS_INFO_GET:
+            return writeSystemInfo(req);
+
+        default:
+            log_error(plfBoot, "Unsupported baseboard command %X", req->cmd & TICKET_COMMAND_MASK);
+            return false;
+    }
+}
+
+/* Like basebd.ko: the longest free ticket, or the oldest reply nobody collected. */
+static uint32_t takeTicket(void)
+{
+    uint32_t best = 0;
+    for (uint32_t i = 1; i < TICKET_COUNT; i++)
+    {
+        if (tickets[i].pending != tickets[best].pending)
+        {
+            if (!tickets[i].pending)
+                best = i;
+        }
+        else if (tickets[i].lastUsed < tickets[best].lastUsed)
+            best = i;
+    }
+
+    if (tickets[best].pending)
+        log_warn(plfBoot, "No free baseboard ticket, dropping the reply to %X", tickets[best].reply.cmd);
+    return best;
 }
 
 static int processSendCommand(BC_REQ *req)
 {
-    switch (req->cmd)
-    {
-        case BC_CMD_JVS_UPDATE:
-        {
-            jvsCommand = *req;
-            memcpy(io.m_jvsInData, ioBuffer, req->srcSize);
+    uint32_t index = takeTicket();
+    Ticket *ticket = &tickets[index];
 
-            if (Config.path.emulate_jvs)
-            {
-                JvsHandle(&jvsPacketSize);
-            }
-            else if (jvsFileDescriptor >= 0)
-            {
-                write(jvsFileDescriptor, io.m_jvsOutData, req->srcSize);
+    memset(&ticket->reply, 0, sizeof(ticket->reply));
+    ticket->reply.status = executeCommand(req, &ticket->reply) ? ACK_STATUS_OK : ACK_STATUS_FAILED;
+    ticket->reply.cmd = TICKET_DONE | index << TICKET_SHIFT | (req->cmd & TICKET_COMMAND_MASK);
+    ticket->pending = true;
+    ticket->lastUsed = ++ticketClock;
 
-                for (uint32_t i = 0; i < req->srcSize; i++)
-                {
-                    if (io.m_jvsOutData[i] == 0xF0)
-                    {
-                        setSenseLine(3);
-                    }
-                    else if (io.m_jvsOutData[i] == 0xF1)
-                    {
-                        setSenseLine(1);
-                    }
-                }
-            }
-        }
-        break;
-
-        case BC_CMD_JVS_SENSE:
-        case BC_CMD_SYS_INFO_GET:
-            break;
-
-        default:
-            log_error(plfBoot, "Unknown BC_CMD %X\n", req->cmd);
-    }
-
-    req->cmd |= 0xF0000000;
+    req->cmd = ticket->reply.cmd;
     return 0;
 }
 
 static int processWaitAck(BC_RET *ret)
 {
-    switch (ret->cmd & 0xFFF)
+    Ticket *ticket = &tickets[ret->cmd >> TICKET_SHIFT & (TICKET_COUNT - 1)];
+
+    if (!ticket->pending)
     {
-        case BC_CMD_SYS_INFO_GET:
-            memcpy(&ioBuffer[96], SERIAL_STRING, strlen(SERIAL_STRING));
-            break;
-
-        case BC_CMD_JVS_SENSE:
-            ret->destAddress = getSenseLine();
-            break;
-
-        case BC_CMD_JVS_UPDATE:
-            memcpy(ioBuffer, getOutputBuffer(), jvsPacketSize);
-            ret->destAddress = jvsCommand.destAddress;
-            ret->destSize = jvsPacketSize;
-            break;
-
-        default:
-            log_error(plfBoot, "Unknown BC_CMD %X\n", ret->cmd & 0xFFF);
+        log_error(plfBoot, "No baseboard request behind ticket %X", ret->cmd);
+        *ret = (BC_RET){.cmd = ret->cmd | TICKET_DONE, .status = ACK_STATUS_FAILED};
+        return 0;
     }
 
-    ret->status = 1;
-    ret->cmd |= 0xF0000000;
+    *ret = ticket->reply;
+    ticket->pending = false;
+    ticket->lastUsed = ++ticketClock;
     return 0;
 }
 
@@ -192,8 +287,11 @@ int baseboardIoctl(int fd, unsigned long request, void *data)
         case IOCTL_WAIT_ACK:
             return processWaitAck((BC_RET *)data);
 
-        case BC_CMD_INIT:
         case BC_CMD_SHM:
+            sharedMemoryPosition = (uint32_t)(uintptr_t)data;
+            break;
+
+        case BC_CMD_INIT:
             break;
 
         default:

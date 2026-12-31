@@ -53,24 +53,40 @@ int createEthSection()
     return 0;
 }
 
+#define COIN_SETTING_MIN 1
+#define COIN_SETTING_MAX 9
+
+/* amCreditIsValidConfig rejects the whole credit record when one of these is out of range. */
+static uint8_t coinSetting(const char* name, int value)
+{
+    if (value >= COIN_SETTING_MIN && value <= COIN_SETTING_MAX)
+        return (uint8_t)value;
+
+    int fallback = config_default_int("Coins", name);
+    log_warn(plfEeprom, "Coins setting %s = %d is outside %d-%d, using the default %d.",
+             name, value, COIN_SETTING_MIN, COIN_SETTING_MAX, fallback);
+    return (uint8_t)fallback;
+}
+
 int createCreditSection()
 {
     AM_SYSDATAwH_CREDIT Credit = {
-        .Unk1 = 9,
-        .Unk2 = 9,
-        .Unk3 = 1,
         .m_Config = {
+            .MaxCredit = 9,
+            .MaxService = 9,
+            .Players = 1,
             .ChuteType = 0,
-            .ServiceType = 1,
+            .ServiceType = 0,
+            .Preset = 1,
             .Operation = Config.Coins.freeplay,
             .CoinRate = {1, 1},
             .BonusAdder = 0,
-            .CreditRate = Config.Coins.credit_rate,
+            .CreditRate = coinSetting("credit_rate", Config.Coins.credit_rate),
             .Cost = {
-                Config.Coins.start, 
-                Config.Coins.continues,
-                Config.Coins.card, 
-                Config.Coins.car,
+                coinSetting("start", Config.Coins.start),
+                coinSetting("continues", Config.Coins.continues),
+                coinSetting("card", Config.Coins.card),
+                coinSetting("car", Config.Coins.car),
                 1, // D.Net Subscribe
                 1, // D.Coin Level 1
                 1, // D.Coin Level 2
@@ -178,6 +194,14 @@ int writeSectiontoFile(FILE* file)
     return fwrite(eepromBuffer, sizeof(eepromBuffer), 1, file);
 }
 
+/* The records the loader does not write stay as the game left them. */
+static bool loadSystemRecords(FILE* eeprom)
+{
+    ZeroMemory(eepromBuffer, sizeof eepromBuffer);
+    fread(eepromBuffer, 1, sizeof eepromBuffer, eeprom);
+    return !ferror(eeprom) && fseek(eeprom, 0, SEEK_SET) == 0;
+}
+
 int eepromSettingsInit()
 {
     FILE* eeprom = fopen(Config.path.eeprom_path, "r+b");
@@ -190,6 +214,12 @@ int eepromSettingsInit()
             log_error(plfEeprom, "Cannot create EEPROM file.");
             return -1;
         }
+    }
+    if (!loadSystemRecords(eeprom))
+    {
+        log_error(plfEeprom, "Cannot read EEPROM file.");
+        fclose(eeprom);
+        return -1;
     }
     eepromFixup();
     fwrite(eepromBuffer, sizeof(eepromBuffer), 1, eeprom);

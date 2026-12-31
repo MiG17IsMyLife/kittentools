@@ -113,6 +113,8 @@ void load_config();
 void config_read_table(const ConfigTable *table);
 /* Reads one value from kitten/config.ini as it is now: false when the file or the key is missing. */
 bool config_read_string(const char *section, const char *name, char *out, size_t outSize);
+/* The default of one int setting of config.def; 0 when there is no such setting. */
+int config_default_int(const char *section, const char *name);
 /* A game's table and which of its GROUP()s to write. What it holds outside any GROUP() is always written. */
 typedef struct ConfigSelection
 {
