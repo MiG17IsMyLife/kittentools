@@ -111,6 +111,8 @@ extern config_t Config;
 void load_config();
 /* Reads a game's own settings from kitten/config.ini. */
 void config_read_table(const ConfigTable *table);
+/* Reads one value from kitten/config.ini as it is now: false when the file or the key is missing. */
+bool config_read_string(const char *section, const char *name, char *out, size_t outSize);
 /* A game's table and which of its GROUP()s to write. What it holds outside any GROUP() is always written. */
 typedef struct ConfigSelection
 {

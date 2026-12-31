@@ -259,7 +259,8 @@ void init_idas_prepatch(uint32_t crc)
                                                                        "UNKNOWN");
     isServerBox = init_idas_network(init);
     log_warn(plfMisc, "  IS_SERVERBOX:     %s", isServerBox ? "YES" : "NO");
-    initFpsLimiter(596, 10, !isServerBox);
+    // Cabinet 1360x768 mode: 84.375 MHz / (1776 x 798)
+    initFpsLimiter(59534, 1000, !isServerBox);
     log_warn(plfMisc, "  SimulateNetwork:  %s", Config.network.simulateNetwork ? "YES" : "NO");
     log_warn(plfMisc, "  Keychip:          %s", Config.sysconf.keychip_serial);
     installIDASCutsceneHooks();

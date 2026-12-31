@@ -206,6 +206,30 @@ void config_read_table(const ConfigTable *table) {
     ini_parse(CONFIG_PATH, handler, (void *)table);
 }
 
+typedef struct ConfigValueRequest {
+    const char *section;
+    const char *name;
+    char *out;
+    size_t outSize;
+    bool found;
+} ConfigValueRequest;
+
+static int value_handler(void *user, const char *section, const char *name, const char *value) {
+    ConfigValueRequest *request = (ConfigValueRequest *)user;
+    if (_stricmp(section, request->section) == 0 && _stricmp(name, request->name) == 0) {
+        snprintf(request->out, request->outSize, "%s", value);
+        request->found = true;
+    }
+    return 1;
+}
+
+bool config_read_string(const char *section, const char *name, char *out, size_t outSize) {
+    ConfigValueRequest request = {.section = section, .name = name, .out = out, .outSize = outSize};
+    if (ini_parse(CONFIG_PATH, value_handler, &request) < 0)
+        return false;
+    return request.found;
+}
+
 static int parseSubnetConfig() {
     const char *subnet_str = Config.network.subnet;
     

@@ -10,6 +10,7 @@
 /* glad must come before <GL/gl.h>. */
 #include "../../graphics/internalRes.h"
 #include "../../graphics/msaa.h"
+#include "../../graphics/sanwa29pfx.h"
 #include "../../graphics/textureFilter.h"
 #include "wmmt3.h"
 #include "wmmt3Graphics.h"
@@ -69,7 +70,7 @@ static bool native_size(void)
 
 void wmmt3_configure_resolution(void)
 {
-    bool cabinetSize = Wmmt3Config.cabinet_resolution;
+    bool cabinetSize = Wmmt3Config.cabinet_resolution || Wmmt3Config.monitor_effect;
     int outputWidth, outputHeight;
     if (Wmmt3Config.fullscreen)
     {
@@ -80,7 +81,7 @@ void wmmt3_configure_resolution(void)
         outputWidth = (int)dm.dmPelsWidth;
         outputHeight = (int)dm.dmPelsHeight;
     }
-    else if (cabinetSize)
+    else if (cabinetSize && !Wmmt3Config.monitor_effect)
     {
         outputWidth = CABINET_WIDTH;
         outputHeight = CABINET_HEIGHT;
@@ -155,6 +156,7 @@ void wmmt3_log_display_settings(void)
         log_warn(plfMisc, "  MSAA:             Disable");
     else
         log_warn(plfMisc, "  MSAA:             %dx", g_samples);
+    log_warn(plfMisc, "  Monitor Effect:   %s", Wmmt3Config.monitor_effect ? "Enable" : "Disable");
     if (Wmmt3Config.anisotropic <= 0)
         log_warn(plfMisc, "  Anisotropic:      Disable");
     else
@@ -209,7 +211,8 @@ static GLuint resolve_scene(void)
 
 static void create_scene_target(void)
 {
-    if (g_gameWidth == g_outputWidth && g_gameHeight == g_outputHeight && !g_stretch && g_samples <= 0)
+    if (g_gameWidth == g_outputWidth && g_gameHeight == g_outputHeight && !g_stretch && g_samples <= 0
+        && !Wmmt3Config.monitor_effect)
         return;
 
     if (g_samples > 0)
@@ -323,7 +326,8 @@ static void present_scene(void)
             x = (width - w) / 2;
             y = (height - h) / 2;
         }
-        blit(source, sourceWidth, sourceHeight, 0, x, y, w, h);
+        if (!Wmmt3Config.monitor_effect || !sanwa29pfx_draw(source, sourceWidth, sourceHeight, x, y, w, h))
+            blit(source, sourceWidth, sourceHeight, 0, x, y, w, h);
     }
     glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
 }
